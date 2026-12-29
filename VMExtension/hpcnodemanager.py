@@ -29,6 +29,7 @@ import struct
 import array
 import fcntl
 import hashlib
+import tempfile
 
 from Utils.WAAgentUtil import waagent
 import Utils.HandlerUtil as Util
@@ -81,45 +82,6 @@ def _is_nodemanager_daemon(pid):
     waagent.Log("The process {0} is not HPC Linux node manager daemon".format(pid))
     return False
 
-def install_package(package_name):
-    if DistroName in ["centos", "redhat", "almalinux", "rocky"]:
-        cmd = "yum -y install " + package_name
-    elif DistroName == "ubuntu":
-        waagent.Log("Updating apt package lists with command: apt-get -y update")
-        exitcode = waagent.Run("apt-get -y update", chk_err=False)
-        if exitcode != 0:
-            waagent.Log("Update apt package lists failed with exitcode: {0}".format(exitcode))
-        cmd = "apt-get -y install " + package_name
-    elif DistroName == "suse":
-        if not os.listdir('/etc/zypp/repos.d'):
-            waagent.Run("zypper ar http://download.opensuse.org/distribution/13.2/repo/oss/suse/ opensuse")
-            cmd = "zypper -n --gpg-auto-import-keys install --force-resolution -l " + package_name
-        else:
-            cmd = "zypper -n install --force-resolution -l " + package_name
-    else:
-        raise Exception("Unsupported Linux Distro.")
-    waagent.Log("The command to install {0}: {1}".format(package_name, cmd))
-    attempt = 1
-    while(True):
-        waagent.Log("Installing package {0} (Attempt {1})".format(package_name, attempt))
-        retcode, retoutput = waagent.RunGetOutput(cmd)
-        if retcode == 0:
-            waagent.Log("package {0} installation succeeded".format(package_name))
-            break
-        else:
-            waagent.Log("package {0} installation failed {1}:\n {2}".format(package_name, retcode, retoutput))
-            if attempt < 10:
-                time.sleep(min(30, pow(2, attempt)))
-                attempt += 1
-                if DistroName == 'suse' and retcode == 104:
-                    waagent.Run("zypper ar http://download.opensuse.org/distribution/13.2/repo/oss/suse/ opensuse")
-                    cmd = "zypper -n --gpg-auto-import-keys install --force-resolution -l " + package_name
-                elif DistroName == "ubuntu":
-                    waagent.Run("apt-get -y update", chk_err=False)
-                continue
-            else:
-                raise Exception("failed to install package {0}:{1}".format(package_name, retcode))
-
 def _uninstall_nodemanager_files():
     if os.path.isdir(InstallRoot):
         for tmpname in os.listdir(InstallRoot):
@@ -134,41 +96,6 @@ def _uninstall_nodemanager_files():
                 shutil.rmtree(tmppath)
             elif os.path.isfile(tmppath):
                 os.remove(tmppath)
-
-def _install_cgroup_tool():
-    if CGroupV2:
-        waagent.Log("cgroup v2 enabled, skip cgroup tools installation")
-    elif waagent.Run("command -v cgexec", chk_err=False) == 0:
-        waagent.Log("cgroup tools was already installed")
-    else:
-        waagent.Log("Start to install cgroup tools")
-        if DistroName == "ubuntu":
-            if re.match("^1", DistroVersion):
-                cg_pkgname = 'cgroup-bin'
-            else:
-                cg_pkgname = 'cgroup-tools'
-        elif (DistroName == "centos" or DistroName == "redhat") and re.match("^6", DistroVersion):
-            cg_pkgname = 'libcgroup'
-        else:
-            cg_pkgname = 'libcgroup-tools'
-        install_package(cg_pkgname)
-        waagent.Log("cgroup tool was successfully installed")
-
-def _install_sysstat():
-    if waagent.Run("command -v iostat", chk_err=False) == 0:
-        waagent.Log("sysstat was already installed")
-    else:
-        waagent.Log("Start to install sysstat")
-        install_package('sysstat')
-        waagent.Log("sysstat was successfully installed")
-
-def _install_pstree():
-    if waagent.Run("command -v pstree", chk_err=False) == 0:
-        waagent.Log("pstree was already installed")
-    else:
-        waagent.Log("Start to install pstree")
-        install_package('psmisc')
-        waagent.Log("pstree was successfully installed")
 
 def get_networkinterfaces():
     """
@@ -342,23 +269,54 @@ def cmpFileHash(file1, file2):
     return digests[0] == digests[1]
 
 
+def _write_config(configfile, configjson):
+    """
+    Replace a configuration file. It contains the cluster authentication key, which lets its
+    holder run commands as root on every node, so no copy may ever be readable by other users.
+    """
+    handle, temp = tempfile.mkstemp(dir=os.path.dirname(configfile))
+    try:
+        with os.fdopen(handle, 'w') as F:
+            F.write(json.dumps(configjson))
+        os.rename(temp, configfile)
+    except:
+        os.remove(temp)
+        raise
+
+def _apply_authentication_key(hutil):
+    """
+    Rotate the key when it was changed in the protected settings of the extension. The settings are only applied
+    once, because this also runs at every boot and must not revert a key that was changed on the node since.
+    """
+    configfile = os.path.join(InstallRoot, 'nodemanager.json')
+    if not os.path.isfile(configfile):
+        return
+    with open(configfile, 'r') as F:
+        configjson = json.load(F)
+    settings = hutil._context._config['runtimeSettings'][0]['handlerSettings'].get('protectedSettings') or {}
+    authentication_key = settings.get('AuthenticationKey')
+    if authentication_key and hutil.is_current_config_seq_greater_inused():
+        configjson["ClusterAuthenticationKey"] = authentication_key
+    _write_config(configfile, configjson)
+    _write_config(os.path.join(os.getcwd(), 'nodemanager.json'), configjson)
+
+def _check_requirements():
+    srcDir = os.path.join(os.getcwd(), "bin")
+    retcode, output = waagent.RunGetOutput("cd {0} && chmod +x nodemanager nodemanager-* && ./nodemanager -v".format(srcDir))
+    if retcode != 0:
+        raise Exception("The HPC node agent cannot run on this machine: {0}".format(output))
+
 def install():
     hutil = parse_context('Install')
     try:
+        srcDir = os.path.join(os.getcwd(), "bin")
+        _check_requirements()
         cleanup_host_entries()
         _uninstall_nodemanager_files()
-        if DistroName in ["centos", "redhat", "almalinux", "rocky"]:
-            waagent.Run("yum-config-manager --setopt=\\*.skip_if_unavailable=1 --save", chk_err=False)
-        _install_cgroup_tool()
-        _install_sysstat()
-        _install_pstree()
-        
         logDir = os.path.join(InstallRoot, "logs")
         if not os.path.isdir(logDir):
             os.makedirs(logDir)
-        srcDir = os.path.join(os.getcwd(), "bin")
         waagent.RunGetOutput("chmod +x {0}/*".format(srcDir))
-        waagent.RunGetOutput("chmod +x {0}/lib/*".format(srcDir))
         for filename in os.listdir(srcDir):
             srcname = os.path.join(srcDir, filename)
             destname = os.path.join(InstallRoot, filename)
@@ -366,13 +324,6 @@ def install():
                 shutil.copy2(srcname, destname)
             elif os.path.isdir(srcname):
                 shutil.copytree(srcname, destname)
-        libdir = os.path.join(InstallRoot, 'lib')
-        for tmpname in os.listdir(libdir):
-            tmppath = os.path.join(libdir, tmpname)
-            if tmpname.endswith(".tar.gz") and os.path.isfile(tmppath):
-                waagent.Run("tar xzvf {0} -C {1}".format(tmppath, libdir))
-                os.remove(tmppath)
-        waagent.Run("chmod -R 755 {0}".format(libdir))
 
         host_name = None
         public_settings = hutil._context._config['runtimeSettings'][0]['handlerSettings'].get('publicSettings')
@@ -470,8 +421,8 @@ def install():
         if authentication_key:
             configjson["ClusterAuthenticationKey"] = authentication_key
         configfile = os.path.join(InstallRoot, 'nodemanager.json')
-        waagent.SetFileContents(configfile, json.dumps(configjson))
-        shutil.copy2(configfile, backup_configfile)
+        _write_config(configfile, configjson)
+        _write_config(backup_configfile, configjson)
         config_firewall_rules()
         if CGroupV2:
             shutil.copy2(os.path.join(InstallRoot, "hpccgroot.service"), "/etc/systemd/system/hpccgroot.service")
@@ -492,6 +443,7 @@ def enable():
             os.killpg(int(pid), 9)
         os.remove(DaemonPidFilePath)
 
+    _apply_authentication_key(hutil)
     args = [get_python_executor(), os.path.join(os.getcwd(), __file__), "daemon"]
     devnull = open(os.devnull, 'w')
     child = subprocess.Popen(args, stdout=devnull, stderr=devnull, preexec_fn=os.setsid)
@@ -631,11 +583,17 @@ def disable():
 
 def update():
     hutil = parse_context('Update')
+    try:
+        # The previous version is uninstalled right after this, so it is the last chance to keep its files.
+        _check_requirements()
+    except Exception as e:
+        hutil.do_exit(1, 'Update', 'error', '1', '{0}'.format(e))
     cleanup_host_entries()
     configfile = os.path.join(InstallRoot, 'nodemanager.json')
     if os.path.isfile(configfile):
         waagent.Log("Update extension: backup the nodemanager configuration file.")
-        shutil.copy2(configfile, os.getcwd())
+        with open(configfile, 'r') as F:
+            _write_config(os.path.join(os.getcwd(), 'nodemanager.json'), json.load(F))
         # A fix only for SUSE Linux that sometimes the hostname got changed because out-of-date host/IP entry in /etc/hosts
         # It may happen when the node was assigned a different IP after deallocation
         if DistroName == 'suse':

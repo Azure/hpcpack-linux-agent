@@ -1,0 +1,4 @@
+# Everything here is packaged for Linux, whatever machine it was checked out on.
+nodemanager/** text eol=lf
+VMExtension/** text eol=lf
+.github/** text eol=lf

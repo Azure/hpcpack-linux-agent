@@ -40,7 +40,6 @@ DistroName = None
 DistroVersion = None
 SetupLogFile = None
 SupportSystemd = False
-CGroupV2 = False
 UseSystemdServiceUnit = False
 
 if not hasattr(subprocess,'check_output'):
@@ -76,36 +75,33 @@ def get_argvalue(argstr):
 	return argstr[start_index:]
 
 
-def install_package(package_name):
-	if DistroName in ["centos", "redhat", "alma", "almalinux", "rocky", "rockylinux"]:
-		cmd = "yum -y install " + package_name
-	elif DistroName == "ubuntu":
-		cmd = "apt-get -y install " + package_name
-	elif DistroName == "suse":
-		cmd = "zypper -n install " + package_name
-	else:
-		raise Exception("Unsupported Linux Distro.")
-	Log("The command to install {0}: {1}".format(package_name, cmd))
-	attempt = 1
-	while(True):
-		Log("Installing package {0} (Attempt {1})".format(package_name, attempt))
-		retcode, retoutput = RunGetOutput(cmd)
-		if retcode == 0:
-			Log("package {0} installation succeeded".format(package_name))
-			break
-		else:
-			Log("package {0} installation failed {0}:\n {1}".format(package_name, retcode, retoutput))
-			if attempt < 3:
-				attempt += 1
-				time.sleep(5)
-				continue
-			else:
-				raise Exception("failed to install package {0}:{1}".format(package_name, retcode))
+def check_requirements(srcpkg):
+	"""
+	Exit before anything is changed if the agent cannot run on this machine.
+	"""
+	# /tmp is often mounted noexec
+	folder = tempfile.mkdtemp(dir = os.path.dirname(InstallRoot))
+	try:
+		srctar = tarfile.open(srcpkg, 'r:gz')
+		try:
+			for member in srctar.getmembers():
+				name = os.path.basename(member.name)
+				if re.match("^nodemanager(-|$)", name) and member.isfile():
+					with open(os.path.join(folder, name), 'wb') as F:
+						shutil.copyfileobj(srctar.extractfile(member), F)
+		finally:
+			srctar.close()
+		errCode, output = RunGetOutput("cd {0} && chmod 755 nodemanager* && ./nodemanager -v".format(folder))
+	finally:
+		shutil.rmtree(folder)
+	if errCode != 0:
+		Log("The hpc node agent cannot run on this machine: " + output)
+		sys.exit(1)
 
 def extract_hpcagent_files(src):
 	srctar = tarfile.open(src, 'r:gz')
 	try:
-		Run("rm -rf {0}/nodemanager {0}/hpcagent {0}/*.sh {0}/*.py {0}/lib {0}/Utils".format(InstallRoot))
+		Run("rm -rf {0}/nodemanager {0}/nodemanager-* {0}/hpcagent {0}/*.sh {0}/*.py {0}/lib {0}/Utils".format(InstallRoot))
 		if (
 			DistroName in ["centos", "redhat", "alma", "almalinux", "rocky", "rockylinux"]
 			and re.match("^[8|9]", DistroVersion)
@@ -114,18 +110,9 @@ def extract_hpcagent_files(src):
 			srctar.extractall(path=InstallRoot, filter="fully_trusted")
 		else:
 			srctar.extractall(InstallRoot)
-		libdir = os.path.join(InstallRoot, 'lib')
-		os.chmod(libdir, 0o644)
-		os.chmod(os.path.join(InstallRoot, 'Utils'), 0o644)
 		# Copy setup.py itself to the InstallRoot
 		shutil.copy2(__file__, InstallRoot)
-		for tmpname in os.listdir(libdir):
-			tmppath = os.path.join(libdir, tmpname)
-			if tmpname.endswith(".tar.gz") and os.path.isfile(tmppath):
-				Run("tar xzvf {0} -C {1}".format(tmppath, libdir))
-				os.remove(tmppath)
-		Run("chmod 755 {0}/nodemanager {0}/hpcagent {0}/*.sh {0}/*.py {0}/Utils/*".format(InstallRoot))
-		Run("chmod -R 755 {0}/lib".format(InstallRoot))
+		Run("chmod 755 {0}/nodemanager {0}/nodemanager-* {0}/hpcagent {0}/*.sh {0}/*.py {0}/Utils {0}/Utils/*".format(InstallRoot))
 	finally:
 		srctar.close()
 
@@ -141,41 +128,6 @@ def remove_hpcagent_files(keep_log=True, keep_cert=True):
 				shutil.rmtree(tmppath)
 			elif os.path.isfile(tmppath):
 				os.remove(tmppath)
-
-def install_cgroup_tools():
-	if CGroupV2:
-		Log("cgroup v2 enabled, skip cgroup tools installation")
-	elif Run("command -v cgexec", chk_err=False) == 0:
-		Log("cgroup tools was already installed")
-	else:
-		Log("Start to install cgroup tools")
-		if DistroName == "ubuntu":
-			if re.match("^1", DistroVersion):
-				cg_pkgname = 'cgroup-bin'
-			else:
-				cg_pkgname = 'cgroup-tools'
-		elif (DistroName == "centos" or DistroName == "redhat") and re.match("^6", DistroVersion):
-			cg_pkgname = 'libcgroup'
-		else:
-			cg_pkgname = 'libcgroup-tools'
-		install_package(cg_pkgname)
-		Log("cgroup tool was successfully installed")
-
-def install_sysstat():
-	if Run("command -v iostat", chk_err=False) == 0:
-		Log("sysstat was already installed")
-	else:
-		Log("Start to install sysstat")
-		install_package('sysstat')
-		Log("sysstat was successfully installed")
-
-def install_pstree():
-	if Run("command -v pstree", chk_err=False) == 0:
-		Log("pstree was already installed")
-	else:
-		Log("Start to install pstree")
-		install_package('psmisc')
-		Log("pstree was successfully installed")
 
 def use_systemd_service_unit():
 	if not SupportSystemd:
@@ -217,6 +169,8 @@ def Usage():
 			'    setup.py -update\n\n' \
 			'*Update the certificate used to communicate with head node:\n' \
 			'    setup.py -updatecert -certfile:<certfile> -certpasswd:<certpass> -authenticationkey:<authenticationkey>\n\n' \
+			'*Update the authentication key, which is prompted for or read from standard input:\n' \
+			'    setup.py -updatekey\n\n' \
 			'Description of the parameters:\n' \
 			'    connectionstring: The connection string of the HPC cluster, typically a list of head node hostnames or full qualified domain names.\n' \
 			'    certfile: The PFX certificate file used to communicate with head node\n' \
@@ -335,6 +289,7 @@ def update():
 		Log("nodemanager.json not found")
 		sys.exit(1)
 
+	check_requirements(srcpkg)
 	Log("Stop the hpc node agent")
 	if SupportSystemd:
 		Run("systemctl stop hpcagent", chk_err=False)
@@ -346,8 +301,7 @@ def update():
 
 	Log("Update the binaries")
 	extract_hpcagent_files(srcpkg)
-	ReplaceFileContentsAtomic(configfile, json.dumps(configjson))
-	os.chmod(configfile, 0o644)
+	write_config(configfile, configjson)
 	if UseSystemdServiceUnit:
 		shutil.move(os.path.join(InstallRoot, "hpcagent.service"), "/etc/systemd/system/hpcagent.service")
 		Run("systemctl daemon-reload")
@@ -406,16 +360,7 @@ def updatecert():
 
 	try:
 		generatekeypair(certfile, certpasswd)
-		if authenticationkey is not None:
-			configfile = os.path.join(InstallRoot, 'nodemanager.json')
-			if not os.path.isfile(configfile):
-				Log("nodemanager.json not found")
-				sys.exit(1)
-			with open(configfile, 'r') as F:
-				configjson = json.load(F)
-				configjson['ClusterAuthenticationKey'] = authenticationkey
-			SetFileContents(configfile, json.dumps(configjson))
-			os.chmod(configfile, 0o640)
+		update_config(authenticationkey)
 		print("The credentials were successfully updated")
 		if SupportSystemd:
 			Run("systemctl restart hpcagent")
@@ -425,6 +370,40 @@ def updatecert():
 	except Exception as e:
 		print("Failed to update certificate: {0}".format(e))
 		sys.exit(1)
+
+def update_config(authenticationkey=None):
+	configfile = os.path.join(InstallRoot, 'nodemanager.json')
+	if not os.path.isfile(configfile):
+		Log("nodemanager.json not found")
+		sys.exit(1)
+	with open(configfile, 'r') as F:
+		configjson = json.load(F)
+	if authenticationkey is not None:
+		configjson['ClusterAuthenticationKey'] = authenticationkey
+	write_config(configfile, configjson)
+
+def updatekey():
+	if len(sys.argv) > 2:
+		# A key on the command line would be visible to every user of this machine.
+		Usage()
+		sys.exit(1)
+	if not is_hpcagent_installed():
+		Log("No hpc agent installed")
+		sys.exit(1)
+	if sys.stdin.isatty():
+		authenticationkey = getpass.getpass(prompt='Please input the new authentication key:')
+	else:
+		authenticationkey = sys.stdin.readline()
+	authenticationkey = authenticationkey.strip()
+	if not re.match(r"^[A-Za-z0-9._~+/=-]+$", authenticationkey):
+		print("The authentication key must consist of alphanumeric characters and -._~+/=")
+		sys.exit(1)
+	update_config(authenticationkey)
+	if SupportSystemd:
+		Run("systemctl restart hpcagent")
+	else:
+		Run("service hpcagent restart")
+	Log("The authentication key was successfully updated")
 
 def install():
 	keepcert = False
@@ -487,6 +466,8 @@ def install():
 		Log("hpc agent was already installed")
 		sys.exit(0)
 
+	srcpkg = os.path.abspath(srcpkg)
+	check_requirements(srcpkg)
 	Log("Start to install HPC Linux node agent")
 	try:
 		extract_hpcagent_files(srcpkg)
@@ -517,16 +498,10 @@ def install():
 		if managehosts:
 			configjson['HostsFileUri'] = api_prefix + "hostsfile"
 		configfile = os.path.join(InstallRoot, 'nodemanager.json')
-		SetFileContents(configfile, json.dumps(configjson))
-		os.chmod(configfile, 0o640)
+		write_config(configfile, configjson)
 		if not keepcert:
 			Log("Generating the key pair from {0}".format(certfile))
 			generatekeypair(certfile, certpasswd)
-
-		Log("Install depending tools ...")
-		install_cgroup_tools()
-		install_sysstat()
-		install_pstree()
 
 		if Run("command -v setsebool", chk_err=False) == 0:
 			Log("Set SELinux boolean value httpd_can_network_connect and allow_httpd_anon_write to true")
@@ -609,10 +584,9 @@ def get_dist_info():
 
 def main():
 	t = time.localtime()
-	global DistroName, DistroVersion, SetupLogFile, SupportSystemd, CGroupV2, UseSystemdServiceUnit
+	global DistroName, DistroVersion, SetupLogFile, SupportSystemd, UseSystemdServiceUnit
 	DistroName, DistroVersion = get_dist_info()
 	SupportSystemd = Run("command -v systemctl", chk_err=False) == 0
-	CGroupV2 = os.path.exists("/sys/fs/cgroup/cgroup.controllers")
 	UseSystemdServiceUnit = use_systemd_service_unit()
 
 	if len(sys.argv) < 2:
@@ -636,6 +610,9 @@ def main():
 	elif re.match("^[-/]*install$", sys.argv[1]):
 		SetupLogFile = "/root/hpcagent_install_%04u%02u%02u-%02u%02u%02u.log" % (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 		install()
+	elif re.match("^[-/]*updatekey$", sys.argv[1]):
+		SetupLogFile = "/root/hpcagent_updatekey_%04u%02u%02u-%02u%02u%02u.log" % (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+		updatekey()
 	elif re.match("^[-/]*updatecert$", sys.argv[1]):
 		SetupLogFile = "/root/hpcagent_updatecert_%04u%02u%02u-%02u%02u%02u.log" % (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 		updatecert()
@@ -675,6 +652,25 @@ def ReplaceStringInFile(fname,src,repl):
 		raise
 	return
 
+
+def write_config(configfile, configjson):
+	"""
+	Replace the configuration file. It contains the cluster authentication key, which lets its
+	holder run commands as root on every node, so no copy may ever be readable by other users.
+	"""
+	handle, temp = tempfile.mkstemp(dir = os.path.dirname(configfile))
+	try:
+		with os.fdopen(handle, 'w') as F:
+			F.write(json.dumps(configjson))
+		os.rename(temp, configfile)
+	except:
+		os.remove(temp)
+		raise
+	# Copies made while following earlier versions of the documentation
+	for name in ['nodemanager_backup.json', 'nodemanager_updated.json']:
+		copy = os.path.join(os.path.dirname(configfile), name)
+		if os.path.isfile(copy) and not os.path.islink(copy):
+			os.chmod(copy, 0o600)
 
 def ReplaceFileContentsAtomic(filepath, contents):
 	"""

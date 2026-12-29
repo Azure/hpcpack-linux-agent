@@ -9,3 +9,18 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+  - package-ecosystem: "cargo"
+    directory: "/nodemanager"
+    groups:
+      cargo:
+        patterns: ["*"]
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+  - package-ecosystem: "docker"
+    directory: "/nodemanager"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
