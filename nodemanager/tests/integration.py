@@ -264,17 +264,21 @@ class AgentTest(unittest.TestCase):
                 {'Path': path, 'MetricId': 3 + i, 'InstanceId': 1, 'InstanceName': '_Total'} for i, path in enumerate([
                     '\\Memory\\Available MBytes', '\\Unknown', '\\Processor\\% Processor Time',
                     '\\System\\Context switches/sec', '\\Network Interface\\Bytes Total/sec'])]}, uri)
+            # Something to measure: an idle machine can use less than one tick per second.
+            busy = subprocess.Popen(['/bin/sh', '-c', 'while :; do :; done'])
+            self.addCleanup(busy.wait)
+            self.addCleanup(busy.kill)
             packet = s.recv(2048)
-            while struct.unpack('<f', packet[360:364])[0] == 0:
+            while 0 in struct.unpack('<4f', packet[348:364]):
                 self.call('ping')
                 packet = s.recv(2048)
         self.assertEqual(len(packet), 1024)
         version, first, _, _, _, count, ticks = struct.unpack('<iIHH8sii', packet[:28])
         self.assertEqual((version, first, count, ticks), (1, 0x39355b92, 4, 1))
         self.assertEqual(struct.unpack('<8H', packet[28:44]), (3, 1, 5, 1, 6, 1, 7, 1))
-        free, cpu, switches, _ = struct.unpack('<4f', packet[348:364])
+        free, cpu, _, _ = struct.unpack('<4f', packet[348:364])
         self.assertAlmostEqual(free, meminfo('MemFree') / 1024, delta=meminfo('MemTotal') / 1024 / 4)
-        self.assertTrue(0 < cpu <= 100 and switches > 0, (cpu, switches))
+        self.assertLessEqual(cpu, 100)
 
     # Running tasks
 
