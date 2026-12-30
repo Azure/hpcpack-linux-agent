@@ -133,6 +133,7 @@ class AgentTest(unittest.TestCase):
 
         head = ThreadingServer(('127.0.0.1', 0), HeadNode)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.options |= ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
         context.load_cert_chain(ROOT + '/certs/nodemanager.crt', ROOT + '/certs/nodemanager.key')
         head.socket = context.wrap_socket(head.socket, server_side=True)
         cls.head = 'https://127.0.0.1:{}'.format(head.server_port)
