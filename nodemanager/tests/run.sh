@@ -17,7 +17,11 @@ for image in "${images[@]}"; do
 		ubuntu:24.04) install='apt-get update -qq && apt-get install -y -qq docker.io iproute2 openssl procps python3 sudo' ;;
 		ubuntu:* | debian:*) install='apt-get update -qq && apt-get install -y -qq iproute2 openssl procps python3 sudo' ;;
 		opensuse/*) install='zypper -q -n install gawk iproute2 openssl procps python3 shadow sudo util-linux' ;;
-		*) install='dnf install -y -q iproute openssl passwd procps-ng python3 sudo util-linux' ;;
+		*)
+			# AppArmor on Ubuntu hosts, such as GitHub's, applies its profile for unix_chkpwd in containers too. With it, root
+			# cannot read a file that has no permissions at all, as /etc/shadow has here, and sudo fails.
+			install='dnf install -y -q iproute openssl passwd procps-ng python3 sudo util-linux && chmod 400 /etc/shadow'
+			;;
 	esac
 	tag=hpcagent-test:${image//[:\/]/-}
 	printf 'FROM %s\nRUN %s\n' "$image" "$install" | docker build -q -t "$tag" - >/dev/null
