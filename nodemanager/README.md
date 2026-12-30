@@ -24,9 +24,9 @@ there is one build for each, and the script `nodemanager` starts the one that ma
 
 | System | OpenSSL |
 | --- | --- |
-| EL 9, Ubuntu 22.04, Debian 12, SLES 15 with `libopenssl3`, and later | 3 |
-| EL 8, Ubuntu 20.04, SLES 15 with `libopenssl1_1` | 1.1.1 |
-| EL 7, Ubuntu 18.04, SLES 12, and earlier | not supported, as OpenSSL or glibc is too old |
+| EL 9, Ubuntu 22.04, Debian 12, SLES 15 SP3 with `libopenssl3`, and later | 3 |
+| EL 8, Ubuntu 20.04, SLES 15 SP3 or later with `libopenssl1_1` | 1.1.1 |
+| EL 7, Ubuntu 18.04, SLES 15 SP2, and earlier | not supported, as OpenSSL or glibc is too old |
 
 ## Releasing
 
