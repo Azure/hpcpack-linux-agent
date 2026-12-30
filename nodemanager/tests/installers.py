@@ -99,6 +99,18 @@ class SetupTest(InstallerTest):
         with open(self.setup.SetupLogFile) as f:
             self.assertIn('needs OpenSSL 3', f.read())
 
+    def test_update_rejects_the_package_of_an_earlier_version(self):
+        os.mkdir(self.root + '/certs')
+        for name in ('certs/nodemanager.pem', 'certs/nodemanager_rsa.key'):
+            open(os.path.join(self.root, name), 'w').close()
+        with tarfile.open(self.package + '/hpcnodeagent.tar.gz', 'w:gz') as tar:
+            tar.add(BUILD + '/hpcnodeagent/nodemanager', './nodemanager')
+        with mock.patch.object(sys, 'argv', ['setup.py', '-update']), self.assertRaises(SystemExit) as error:
+            self.setup.update()
+        self.assertEqual((error.exception.code, self.commands), (1, []))
+        with open(self.setup.SetupLogFile) as f:
+            self.assertIn('earlier version', f.read())
+
     def test_updatekey(self):
         with mock.patch.object(sys, 'argv', ['setup.py', '-updatekey']):
             with mock.patch.object(sys, 'stdin', io.StringIO('new-key\n')):

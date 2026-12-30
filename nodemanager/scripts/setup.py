@@ -91,6 +91,9 @@ def check_requirements(srcpkg):
 						shutil.copyfileobj(srctar.extractfile(member), F)
 		finally:
 			srctar.close()
+		if not os.path.isfile(os.path.join(folder, 'nodemanager-openssl3')):
+			Log("hpcnodeagent.tar.gz is of an earlier version than setup.py. Use two files of the same version.")
+			sys.exit(1)
 		errCode, output = RunGetOutput("cd {0} && chmod 755 nodemanager* && ./nodemanager -v".format(folder))
 	finally:
 		shutil.rmtree(folder)
