@@ -333,12 +333,11 @@ impl Task {
         let status = child.wait().await.context("cannot wait for the task")?;
         let (exit_code, mut message) = self.describe_exit(pid, status);
         if status.code().is_some() && !is_streamed {
-            if let Ok(text) = self.read_output("head", MESSAGE_BYTES, &folder.stdout).await {
+            let (stdout, stderr) = self.read_outputs("head", MESSAGE_BYTES, folder).await;
+            if let Ok(text) = stdout {
                 message += &format!("STDOUT: {text}\n");
             }
-            if folder.stdout != folder.stderr
-                && let Ok(text) = self.read_output("head", MESSAGE_BYTES, &folder.stderr).await
-            {
+            if let Some(Ok(text)) = stderr {
                 message += &format!("STDERR: {text}\n");
             }
         }
@@ -420,6 +419,20 @@ impl Task {
         }
     }
 
+    /// Reads standard output, and standard error if it is separate. At the same time, as Docker needs a while for each.
+    async fn read_outputs(
+        &self,
+        program: &str,
+        bytes: u32,
+        folder: &TaskFolder,
+    ) -> (Result<String>, Option<Result<String>>) {
+        let stderr = async {
+            let is_separate = folder.stdout != folder.stderr;
+            if is_separate { Some(self.read_output(program, bytes, &folder.stderr).await) } else { None }
+        };
+        tokio::join!(self.read_output(program, bytes, &folder.stdout), stderr)
+    }
+
     /// Reads a task output file as the job user, who may have pointed it at anything.
     async fn read_output(&self, program: &str, bytes: u32, path: &str) -> Result<String> {
         let mut shell = self.user_command("/bin/bash");
@@ -444,12 +457,12 @@ impl Task {
     /// The end of what the task has printed so far
     pub async fn peek(&self) -> String {
         let Some(folder) = self.folder.get().filter(|_| self.sandbox.has_started()) else { return String::new() };
-        let read = async |path| self.read_output("tail", PEEK_BYTES, path).await.unwrap_or_else(|e| e.to_string());
-        let out = read(&folder.stdout).await;
-        if folder.stdout == folder.stderr {
-            return out;
+        let text = |output: Result<String>| output.unwrap_or_else(|e| e.to_string());
+        let (stdout, stderr) = self.read_outputs("tail", PEEK_BYTES, folder).await;
+        match stderr {
+            Some(stderr) => format!("STDOUT:\n{}\nSTDERR:\n{}", text(stdout), text(stderr)),
+            None => text(stdout),
         }
-        format!("STDOUT:\n{out}\nSTDERR:\n{}", read(&folder.stderr).await)
     }
 }
 

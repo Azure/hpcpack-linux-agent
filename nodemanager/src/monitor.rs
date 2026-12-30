@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,11 +11,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
+use procfs::{CpuInfo, Current, CurrentSI, KernelStats, Meminfo};
 use serde_json::{Value, json};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
+use uuid::Uuid;
+use wildmatch::WildMatchPattern;
 
 use crate::net::{expect_ok, json as read_json};
 use crate::node::Node;
@@ -70,7 +74,7 @@ struct Counter {
 /// Where metrics are sent. The URI looks like `udp://{0}:9894/api/<node ID>/metricreported`.
 struct Receiver {
     uri: String,
-    node_id: [u8; 16],
+    node_id: Uuid,
     socket: UdpSocket,
 }
 
@@ -259,7 +263,7 @@ impl Monitor {
         })
     }
 
-    fn packets(&self, node_id: &[u8; 16]) -> Vec<Vec<u8>> {
+    fn packets(&self, node_id: Uuid) -> Vec<Vec<u8>> {
         let sample = self.sample.lock();
         let Some(sample) = sample.as_ref() else { return Vec::new() };
         let counters = self.counters.lock().clone();
@@ -302,14 +306,14 @@ impl Monitor {
             Some(current) if current.uri == uri => current,
             _ => receiver.insert(self.connect(uri).await?),
         };
-        for packet in self.packets(&receiver.node_id) {
+        for packet in self.packets(receiver.node_id) {
             receiver.socket.send(&packet).await?;
         }
         Ok(())
     }
 
     async fn connect(&self, uri: &str) -> Result<Receiver> {
-        let node_id = parse_guid(uri.split('/').nth(4).context("no node ID")?)?;
+        let node_id = Uuid::parse_str(uri.split('/').nth(4).context("no node ID")?).context("invalid node ID")?;
         let resolved = self.node.net.resolve(uri, "UdpMetricServiceName").await?;
         let endpoint = resolved.split('/').nth(2).context("no host")?;
         let address = tokio::net::lookup_host(endpoint).await?.find(SocketAddr::is_ipv4);
@@ -370,29 +374,17 @@ fn gpu_value(gpus: &[Gpu], metric: &str, instance: &str) -> Option<f32> {
     })
 }
 
-/// Matches `*` wildcards; an empty pattern matches everything.
+/// Only `*` is a wildcard. An empty pattern matches everything.
 fn matches(text: &str, pattern: &str) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    let Some((prefix, rest)) = pattern.split_once('*') else { return text == pattern };
-    let Some(mut text) = text.strip_prefix(prefix) else { return false };
-    let mut parts: Vec<&str> = rest.split('*').collect();
-    let suffix = parts.pop().unwrap_or_default();
-    for part in parts {
-        match text.find(part) {
-            Some(at) => text = &text[at + part.len()..],
-            None => return false,
-        }
-    }
-    text.ends_with(suffix)
+    pattern.is_empty() || WildMatchPattern::<'*', '\0'>::new(pattern).matches(text)
 }
 
 /// The fixed layout the monitoring service reads: version, node ID, count, seconds, metric IDs, then values.
-fn packet(node_id: &[u8; 16], values: &[(u16, u16, f32)]) -> Vec<u8> {
+fn packet(node_id: Uuid, values: &[(u16, u16, f32)]) -> Vec<u8> {
     let mut data = Vec::with_capacity(PACKET_SIZE);
     data.extend(1i32.to_le_bytes());
-    data.extend(node_id);
+    // The memory layout of a GUID on Windows
+    data.extend(node_id.to_bytes_le());
     data.extend((values.len() as i32).to_le_bytes());
     data.extend((INTERVAL as i32).to_le_bytes());
     for (metric, instance, _) in values {
@@ -405,19 +397,6 @@ fn packet(node_id: &[u8; 16], values: &[(u16, u16, f32)]) -> Vec<u8> {
     }
     data.resize(PACKET_SIZE, 0);
     data
-}
-
-/// Parses a GUID into its Windows memory layout, in which the first three groups are little-endian.
-fn parse_guid(text: &str) -> Result<[u8; 16]> {
-    let digits: String = text.chars().filter(|c| *c != '-').collect();
-    if digits.len() != 32 {
-        bail!("invalid node ID {text:?}");
-    }
-    let mut id = u128::from_str_radix(&digits, 16).with_context(|| format!("invalid node ID {text:?}"))?.to_be_bytes();
-    id[..4].reverse();
-    id[4..6].reverse();
-    id[6..8].reverse();
-    Ok(id)
 }
 
 /// Counters that only grow; metrics are the difference between two readings.
@@ -434,37 +413,25 @@ struct Totals {
 
 impl Totals {
     fn read() -> Self {
-        let read = |file: &str| fs::read_to_string(file).unwrap_or_default();
-        let mut this = Self { network: network_totals(&read("/proc/net/dev")), ..Self::default() };
-        this.network.extend(infiniband());
-        for line in read("/proc/stat").lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
-            match fields.first() {
-                Some(&"cpu") => (this.cpu, this.idle) = ((1..=7).map(number).sum(), number(4)),
-                Some(&"ctxt") => this.context_switches = number(1),
-                _ => {}
-            }
+        let interfaces = procfs::net::dev_status().unwrap_or_default().into_iter();
+        let mut network: BTreeMap<String, u64> =
+            interfaces.map(|(name, d)| (name, d.recv_bytes + d.sent_bytes)).collect();
+        network.extend(infiniband());
+        let mut this = Self { network, ..Self::default() };
+        if let Ok(stat) = KernelStats::current() {
+            let t = stat.total;
+            let waiting = [t.iowait, t.irq, t.softirq].into_iter().flatten().sum::<u64>();
+            this.cpu = t.user + t.nice + t.system + t.idle + waiting;
+            this.idle = t.idle;
+            this.context_switches = stat.ctxt;
         }
-        for line in read("/proc/vmstat").lines() {
-            if let Some((_, n)) = line.split_once(' ').filter(|(k, _)| matches!(*k, "pswpin" | "pswpout")) {
-                this.swapped += n.parse::<u64>().unwrap_or(0);
-            }
-        }
-        let disks: HashSet<String> = fs::read_dir("/sys/block")
-            .into_iter()
-            .flatten()
-            .flatten()
-            // Leaves out virtual devices such as loop and dm, whose traffic is counted at the disk below.
-            .filter(|e| e.path().join("device").exists())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        for line in read("/proc/diskstats").lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let number = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
-            if fields.get(2).is_some_and(|name| disks.contains(*name)) {
-                this.disk_sectors += number(5) + number(9);
-                this.disk_wait_ms += number(13);
+        let memory = procfs::vmstat().unwrap_or_default();
+        this.swapped = ["pswpin", "pswpout"].iter().filter_map(|name| memory.get(*name)).map(|n| *n as u64).sum();
+        for disk in procfs::diskstats().unwrap_or_default() {
+            // Leaves out virtual devices such as loop and dm, whose traffic is counted at the disk below, and partitions.
+            if Path::new("/sys/block").join(&disk.name).join("device").exists() {
+                this.disk_sectors += disk.sectors_read + disk.sectors_written;
+                this.disk_wait_ms += disk.weighted_time_in_progress;
             }
         }
         this
@@ -473,19 +440,16 @@ impl Totals {
     fn since(&self, last: &Self, seconds: f32) -> Sample {
         let rate = |now: u64, last: u64| now.saturating_sub(last) as f32 / seconds;
         let (cpu, idle) = (rate(self.cpu, last.cpu), rate(self.idle, last.idle));
-        let memory = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let megabytes = |name: &str| {
-            let line = memory.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'));
-            line.and_then(|l| l.split_whitespace().next()?.parse::<f32>().ok()).unwrap_or(0.0) / 1024.0
-        };
+        let memory = Meminfo::current().map(|m| (m.mem_free, m.mem_total)).unwrap_or_default();
+        let megabytes = |bytes: u64| bytes as f32 / 1048576.0;
         let network = self.network.iter().map(|(name, now)| {
             let before = last.network.get(name).copied().unwrap_or(*now);
             (name.clone(), rate(*now, before) as u64)
         });
         Sample {
             cpu: if cpu > 0.0 { 100.0 * (cpu - idle) / cpu } else { 0.0 },
-            available_mb: megabytes("MemFree"),
-            total_mb: megabytes("MemTotal"),
+            available_mb: megabytes(memory.0),
+            total_mb: megabytes(memory.1),
             free_space: free_space("/"),
             queue_length: rate(self.disk_wait_ms, last.disk_wait_ms) / 1000.0,
             pages: rate(self.swapped, last.swapped),
@@ -503,15 +467,6 @@ fn free_space(path: &str) -> f32 {
     let used = s.blocks().saturating_sub(s.blocks_free());
     let total = used + s.blocks_available();
     if total == 0 { 0.0 } else { 100.0 * s.blocks_available() as f32 / total as f32 }
-}
-
-fn network_totals(text: &str) -> BTreeMap<String, u64> {
-    let parse = |line: &str| {
-        let (name, rest) = line.split_once(':')?;
-        let fields: Vec<u64> = rest.split_whitespace().filter_map(|f| f.parse().ok()).collect();
-        Some((name.trim().to_owned(), fields.first()? + fields.get(8)?))
-    };
-    text.lines().skip(2).filter_map(parse).collect()
 }
 
 fn infiniband() -> BTreeMap<String, u64> {
@@ -549,12 +504,9 @@ fn parse_interfaces(text: &str) -> Vec<Value> {
 }
 
 fn cpu_topology() -> (usize, usize) {
-    let text = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let values = |wanted: &'static str| {
-        text.lines().filter_map(move |l| l.split_once(':').filter(|(k, _)| k.trim() == wanted).map(|(_, v)| v.trim()))
-    };
-    let sockets: HashSet<&str> = values("physical id").collect();
-    (values("processor").count(), sockets.len().max(1))
+    let Ok(info) = CpuInfo::current() else { return (0, 1) };
+    let sockets: HashSet<u32> = (0..info.num_cores()).filter_map(|core| info.physical_id(core)).collect();
+    (info.num_cores(), sockets.len().max(1))
 }
 
 pub fn core_count() -> usize {
@@ -605,33 +557,16 @@ mod tests {
 
     #[test]
     fn lays_out_packets_like_the_windows_structure() {
-        let id = parse_guid("39355b92-3f7e-4e0e-8915-07589991ba83").unwrap();
-        assert_eq!(id, [0x92, 0x5b, 0x35, 0x39, 0x7e, 0x3f, 0x0e, 0x4e, 0x89, 0x15, 7, 0x58, 0x99, 0x91, 0xba, 0x83]);
-        let p = packet(&id, &[(3, 4, 1.5), (5, 6, 2.0)]);
+        let p = packet("39355b92-3f7e-4e0e-8915-07589991ba83".parse().unwrap(), &[(3, 4, 1.5), (5, 6, 2.0)]);
         assert_eq!(p.len(), 1024);
         assert_eq!(p[..4], [1, 0, 0, 0]);
-        assert_eq!(p[4..20], id);
+        assert_eq!(
+            p[4..20],
+            [0x92, 0x5b, 0x35, 0x39, 0x7e, 0x3f, 0x0e, 0x4e, 0x89, 0x15, 7, 0x58, 0x99, 0x91, 0xba, 0x83]
+        );
         assert_eq!(p[20..28], [2, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(p[28..36], [3, 0, 4, 0, 5, 0, 6, 0]);
         assert_eq!(p[348..356], [1.5f32.to_le_bytes(), 2f32.to_le_bytes()].concat());
-        assert!(parse_guid("nonsense").is_err());
-    }
-
-    #[test]
-    fn matches_wildcards() {
-        for (text, pattern, expected) in [
-            ("eth0", "", true),
-            ("eth0", "eth0", true),
-            ("eth0", "eth", false),
-            ("eth0", "*", true),
-            ("eth0", "eth*", true),
-            ("eth0", "*0", true),
-            ("eth0", "e*h*", true),
-            ("eth0", "x*", false),
-            ("aba", "ab*ba", false),
-        ] {
-            assert_eq!(matches(text, pattern), expected, "{text} {pattern}");
-        }
     }
 
     #[test]

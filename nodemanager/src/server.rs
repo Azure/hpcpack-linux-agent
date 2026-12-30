@@ -203,9 +203,9 @@ impl Server {
     }
 }
 
-/// Compares in constant time for a given length.
+/// Takes the same time wherever the difference is.
 fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+    a.len() == b.len() && openssl::memcmp::eq(a, b)
 }
 
 fn raw(status: StatusCode, content_type: &'static str, body: Bytes) -> Reply {

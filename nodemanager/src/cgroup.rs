@@ -15,6 +15,8 @@ use log::{info, warn};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::statfs::{CGROUP2_SUPER_MAGIC, statfs};
 use nix::unistd::Pid;
+use procfs::ProcessCGroup;
+use procfs::process::{Process, all_processes};
 use tokio::time::sleep;
 
 const ROOT: &str = "/sys/fs/cgroup";
@@ -49,8 +51,13 @@ impl Hierarchy {
             let delegated = ["hpccgroot.service", "hpcagent.service"].map(|s| slice.join(s));
             return Self::V2(delegated.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| ROOT.into()));
         }
-        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-        let mounts = v1_mounts(&mounts);
+        let mut mounts = HashMap::new();
+        for mount in procfs::mounts().unwrap_or_default().iter().filter(|m| m.fs_vfstype == "cgroup") {
+            // Several controllers can share one mount.
+            for controller in V1_CONTROLLERS.iter().filter(|c| mount.fs_mntops.contains_key(**c)) {
+                mounts.entry(*controller).or_insert_with(|| PathBuf::from(&mount.fs_file));
+            }
+        }
         if mounts.len() == V1_CONTROLLERS.len() { Self::V1(mounts) } else { Self::None }
     }
 
@@ -122,18 +129,17 @@ impl Hierarchy {
 
     /// The group Docker placed a container in, looked up from the container's first process.
     pub fn of_process(&self, pid: i32) -> Option<Cgroup> {
-        let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-        let find = |wanted: &str| {
-            membership.lines().find_map(|line| {
-                let mut fields = line.splitn(3, ':').skip(1);
-                let (controllers, path) = (fields.next()?, fields.next()?);
-                controllers.split(',').any(|c| c == wanted).then(|| path.trim_start_matches('/'))
-            })
+        let groups = Process::new(pid).and_then(|p| p.cgroups()).ok()?;
+        let find = |wanted: &dyn Fn(&ProcessCGroup) -> bool| {
+            let path = groups.0.iter().find(|g| wanted(g))?.pathname.trim_start_matches('/');
+            (!path.is_empty()).then_some(path)
         };
         match self {
-            Self::V2(_) => find("").filter(|p| !p.is_empty()).map(|p| Cgroup::V2(Path::new(ROOT).join(p))),
+            Self::V2(_) => find(&|g| g.hierarchy == 0).map(|p| Cgroup::V2(Path::new(ROOT).join(p))),
             Self::V1(m) => {
-                let dirs = m.iter().map(|(c, mount)| Some((*c, mount.join(find(c).filter(|p| !p.is_empty())?))));
+                let dirs = m
+                    .iter()
+                    .map(|(c, mount)| Some((*c, mount.join(find(&|g| g.controllers.iter().any(|name| name == c))?))));
                 dirs.collect::<Option<_>>().map(Cgroup::V1)
             }
             Self::None => None,
@@ -258,21 +264,6 @@ impl Cgroup {
     }
 }
 
-fn v1_mounts(mounts: &str) -> HashMap<&'static str, PathBuf> {
-    let mut found = HashMap::new();
-    for line in mounts.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        if let [_, path, "cgroup", options, ..] = f[..] {
-            for controller in V1_CONTROLLERS {
-                if options.split(',').any(|o| o == controller) {
-                    found.entry(controller).or_insert_with(|| path.into());
-                }
-            }
-        }
-    }
-    found
-}
-
 fn write(dir: &Path, file: &str, value: &str) -> Result<()> {
     let path = dir.join(file);
     fs::write(&path, value).with_context(|| format!("write {value:?} to {}", path.display()))
@@ -319,29 +310,19 @@ pub fn signal_all(pids: &[i32], signal: Signal) {
 
 /// `root` and everything descended from it, for tasks that run without a control group.
 pub fn descendants(root: i32) -> Vec<i32> {
+    let mut found = Vec::new();
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
-        // The command name is in parentheses and can itself contain spaces and parentheses.
-        let mut fields = stat.rsplit(')').next().unwrap_or_default().split_whitespace();
-        let (state, parent) = (fields.next(), fields.next().and_then(|p| p.parse::<i32>().ok()));
-        if let (Some(state), Some(parent)) = (state, parent)
-            && state != "Z"
-        {
-            if pid == root {
-                children.entry(0).or_default().push(pid);
-            } else {
-                children.entry(parent).or_default().push(pid);
-            }
+    let processes = all_processes().into_iter().flatten().flatten();
+    for process in processes.filter_map(|p| p.stat().ok()).filter(|p| p.state != 'Z') {
+        if process.pid == root {
+            found.push(root);
+        } else {
+            children.entry(process.ppid).or_default().push(process.pid);
         }
     }
-    let mut found = children.remove(&0).unwrap_or_default();
-    found.retain(|p| *p == root);
     let mut next = 0;
-    while next < found.len() {
-        let more = children.remove(&found[next]).unwrap_or_default();
-        found.extend(more);
+    while let Some(parent) = found.get(next) {
+        found.extend(children.remove(parent).unwrap_or_default());
         next += 1;
     }
     found
@@ -350,18 +331,6 @@ pub fn descendants(root: i32) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_v1_controllers_mounted_together_and_apart() {
-        let mounts = "cgroup /sys/fs/cgroup/cpu,cpuacct cgroup rw,nosuid,cpu,cpuacct 0 0\n\
-                      cgroup /sys/fs/cgroup/cpuset cgroup rw,cpuset 0 0\n\
-                      cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\n\
-                      cgroup /sys/fs/cgroup/freezer cgroup rw,freezer 0 0\n\
-                      cgroup /sys/fs/cgroup/systemd cgroup rw,name=systemd 0 0\n";
-        let found = v1_mounts(mounts);
-        assert_eq!(found.len(), 4);
-        assert_eq!(found["cpuacct"], Path::new("/sys/fs/cgroup/cpu,cpuacct"));
-    }
 
     #[test]
     fn lists_descendants() {

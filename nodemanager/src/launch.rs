@@ -14,6 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
+use procfs::ProcResult;
+use procfs::process::Process;
 use tokio::process::Command;
 use tokio::time::sleep;
 
@@ -201,12 +203,13 @@ fn sudo_requires_tty() -> bool {
 }
 
 fn is_waiting_shell(pid: i32, uid: u32, launcher: &str) -> bool {
-    let proc = Path::new("/proc").join(pid.to_string());
-    let read = |file: &str| fs::read_to_string(proc.join(file)).unwrap_or_default();
     // `sudo` and `su` have the script in their command line too, hence the check for bash itself.
-    let status = read("status");
-    let owner = status.lines().find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next()?.parse::<u32>().ok());
-    owner == Some(uid) && read("comm").trim() == "bash" && read("cmdline").split('\0').any(|arg| arg == launcher)
+    let check = || {
+        let process = Process::new(pid)?;
+        let is_shell = process.stat()?.comm == "bash" && process.cmdline()?.iter().any(|arg| arg == launcher);
+        ProcResult::Ok(is_shell && process.status()?.ruid == uid)
+    };
+    check().unwrap_or(false)
 }
 
 fn create_file(path: &Path, contents: &str) -> Result<()> {

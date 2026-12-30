@@ -1,13 +1,14 @@
 //! `nodemanager.json`. It holds the cluster authentication key, so every write is atomic and mode 0600.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
+use tempfile::NamedTempFile;
 
 /// Copies left behind by earlier agents or by the previously documented key rotation steps.
 const LEFTOVERS: [&str; 3] = ["nodemanager.json.tmp", "nodemanager_backup.json", "nodemanager_updated.json"];
@@ -63,12 +64,12 @@ fn restrict(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces `path` atomically. The temporary file is never readable by anyone but its owner.
+/// Replaces `path` atomically. Temporary files can only be read by their owner.
 fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let temp = path.with_extension("json.new");
-    let _ = fs::remove_file(&temp);
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = NamedTempFile::new_in(directory)?;
     file.write_all(contents)?;
-    file.sync_all()?;
-    fs::rename(&temp, path)
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }

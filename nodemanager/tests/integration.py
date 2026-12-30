@@ -9,6 +9,7 @@ Needs Python 3.5+, bash, openssl, and sudo or su.
 import json
 import os
 import pwd
+import re
 import shutil
 import socket
 import ssl
@@ -103,6 +104,10 @@ def sh(command):
 def read(path):
     with open(path) as f:
         return f.read()
+
+
+def meminfo(name):
+    return int(re.search(name + r': *(\d+) kB', read('/proc/meminfo')).group(1))
 
 
 def mode(path):
@@ -218,8 +223,9 @@ class AgentTest(unittest.TestCase):
         headers, body = HeadNode.wait('/registerrequested')
         self.assertEqual(headers['AuthenticationKey'], KEY)
         self.assertEqual(body['NodeName'], NODE)
-        self.assertGreater(body['CoreCount'], 0)
-        self.assertGreater(body['MemoryMegabytes'], 0)
+        sockets = set(re.findall(r'(?m)^physical id\s*: (\d+)$', read('/proc/cpuinfo')))
+        self.assertEqual((body['CoreCount'], body['SocketCount']), (os.cpu_count(), len(sockets) or 1))
+        self.assertEqual(body['MemoryMegabytes'], meminfo('MemTotal') // 1024)
         self.call('ping', callback=self.callback + 'computenodereported')
         body = HeadNode.wait('/computenodereported')[1]
         self.assertEqual(body['Name'], NODE)
@@ -255,14 +261,20 @@ class AgentTest(unittest.TestCase):
             uri = 'udp://{{0}}:{}/api/{}/metricreported'.format(s.getsockname()[1], NODE_ID)
             time.sleep(1.5)
             self.call('metricconfig', {'MetricCounters': [
-                {'Path': '\\Memory\\Available MBytes', 'MetricId': 3, 'InstanceId': 1, 'InstanceName': ''},
-                {'Path': '\\Unknown', 'MetricId': 4, 'InstanceId': 1, 'InstanceName': ''}]}, uri)
+                {'Path': path, 'MetricId': 3 + i, 'InstanceId': 1, 'InstanceName': '_Total'} for i, path in enumerate([
+                    '\\Memory\\Available MBytes', '\\Unknown', '\\Processor\\% Processor Time',
+                    '\\System\\Context switches/sec', '\\Network Interface\\Bytes Total/sec'])]}, uri)
             packet = s.recv(2048)
+            while struct.unpack('<f', packet[360:364])[0] == 0:
+                self.call('ping')
+                packet = s.recv(2048)
         self.assertEqual(len(packet), 1024)
         version, first, _, _, _, count, ticks = struct.unpack('<iIHH8sii', packet[:28])
-        self.assertEqual((version, first, count, ticks), (1, 0x39355b92, 1, 1))
-        self.assertEqual(struct.unpack('<HH', packet[28:32]), (3, 1))
-        self.assertGreater(struct.unpack('<f', packet[348:352])[0], 0)
+        self.assertEqual((version, first, count, ticks), (1, 0x39355b92, 4, 1))
+        self.assertEqual(struct.unpack('<8H', packet[28:44]), (3, 1, 5, 1, 6, 1, 7, 1))
+        free, cpu, switches, _ = struct.unpack('<4f', packet[348:364])
+        self.assertAlmostEqual(free, meminfo('MemFree') / 1024, delta=meminfo('MemTotal') / 1024 / 4)
+        self.assertTrue(0 < cpu <= 100 and switches > 0, (cpu, switches))
 
     # Running tasks
 
@@ -468,7 +480,9 @@ class AgentTest(unittest.TestCase):
         begin = time.time()
         reply = self.call('endtask', dict(ids, TaskCancelGracePeriod=9), self.callback + 'taskcompleted')
         self.assertLess(time.time() - begin, 4)
-        self.assertEqual((reply['ExitCode'], reply['Exited'], self.result(task)['ExitCode']), (3, True, 3))
+        # Docker can need more than a second to end the task and to read its output.
+        self.assertIn((reply['ExitCode'], reply['Exited']), [(3, True), (171, False)])
+        self.assertEqual(self.result(task)['ExitCode'], 3)
 
     @unittest.skipUnless(DOCKER, 'needs Docker')
     def test_docker_control_files_are_ignored(self):
