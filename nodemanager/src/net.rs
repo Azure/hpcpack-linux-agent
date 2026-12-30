@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::tls::Version;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 
@@ -27,6 +28,9 @@ impl Net {
         let client = Client::builder()
             // Cluster certificates are normally self-signed and not issued to the host name.
             .tls_danger_accept_invalid_certs(true)
+            // Windows asks for a client certificate after the handshake. With TLS 1.3, it closes the connection if the
+            // client has not announced support for that, which native-tls cannot do.
+            .tls_version_max(Version::TLS_1_2)
             // A redirect must not carry the cluster key to another host.
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

@@ -36,6 +36,10 @@ class HeadNode(BaseHTTPRequestHandler):
     lock = threading.Condition()
 
     def handle_request(self):
+        if self.connection.version() == 'TLSv1.3':
+            # What Windows does, as the agent does not support post-handshake authentication
+            self.close_connection = True
+            return
         length = int(self.headers.get('Content-Length', 0))
         body = json.loads(self.rfile.read(length).decode()) if length else None
         with self.lock:
