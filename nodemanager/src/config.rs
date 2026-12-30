@@ -4,9 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 
 use anyhow::{Context, Result};
+use parking_lot::RwLock;
 use serde_json::{Map, Value};
 
 /// Copies left behind by earlier agents or by the previously documented key rotation steps.
@@ -30,25 +30,25 @@ impl Config {
     }
 
     pub fn str(&self, name: &str) -> String {
-        self.data.read().unwrap().get(name).and_then(Value::as_str).unwrap_or_default().to_owned()
+        self.data.read().get(name).and_then(Value::as_str).unwrap_or_default().to_owned()
     }
 
     pub fn int(&self, name: &str) -> Option<i64> {
-        self.data.read().unwrap().get(name).and_then(Value::as_i64)
+        self.data.read().get(name).and_then(Value::as_i64)
     }
 
     pub fn bool(&self, name: &str) -> bool {
-        self.data.read().unwrap().get(name).and_then(Value::as_bool).unwrap_or(false)
+        self.data.read().get(name).and_then(Value::as_bool).unwrap_or(false)
     }
 
     pub fn list(&self, name: &str) -> Vec<String> {
-        let data = self.data.read().unwrap();
+        let data = self.data.read();
         let items = data.get(name).and_then(Value::as_array);
         items.into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect()
     }
 
     pub fn set(&self, name: &str, value: &str) -> Result<()> {
-        let mut data = self.data.write().unwrap();
+        let mut data = self.data.write();
         data.insert(name.to_owned(), value.into());
         write_private(&self.path, &serde_json::to_vec(&*data)?)
             .with_context(|| format!("cannot save {}", self.path.display()))
@@ -71,35 +71,4 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.write_all(contents)?;
     file.sync_all()?;
     fs::rename(&temp, path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mode(p: &Path) -> u32 {
-        fs::metadata(p).unwrap().permissions().mode() & 0o777
-    }
-
-    #[test]
-    fn repairs_and_keeps_private_permissions() {
-        let dir = std::env::temp_dir().join(format!("nm-config-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (file, backup) = (dir.join("nodemanager.json"), dir.join("nodemanager_backup.json"));
-        for f in [&file, &backup] {
-            fs::write(f, r#"{"ClusterAuthenticationKey":"secret","Extra":[1]}"#).unwrap();
-            fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-
-        let config = Config::load(&file).unwrap();
-        assert_eq!((mode(&file), mode(&backup)), (0o600, 0o600));
-
-        config.set("HeartbeatUri", "https://{0}/x").unwrap();
-        assert_eq!(mode(&file), 0o600);
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["ClusterAuthenticationKey"], "secret");
-        assert_eq!(saved["Extra"][0], 1);
-        assert_eq!(saved["HeartbeatUri"], "https://{0}/x");
-        fs::remove_dir_all(&dir).unwrap();
-    }
 }

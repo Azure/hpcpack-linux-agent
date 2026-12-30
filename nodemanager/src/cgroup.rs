@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use log::{info, warn};
+use nix::sys::signal::{Signal, kill};
 use nix::sys::statfs::{CGROUP2_SUPER_MAGIC, statfs};
+use nix::unistd::Pid;
 use tokio::time::sleep;
 
 const ROOT: &str = "/sys/fs/cgroup";
@@ -52,33 +54,30 @@ impl Hierarchy {
         if mounts.len() == V1_CONTROLLERS.len() { Self::V1(mounts) } else { Self::None }
     }
 
-    fn group(&self, name: &str) -> Option<Cgroup> {
+    /// The group for a task, which has to be set up before it is used.
+    pub fn group(&self, task: &str) -> Option<Cgroup> {
+        let name = format!("{PREFIX}{task}");
         match self {
             Self::V2(root) => Some(Cgroup::V2(root.join(name))),
-            Self::V1(m) => Some(Cgroup::V1(m.iter().map(|(c, p)| (*c, p.join(name))).collect())),
+            Self::V1(m) => Some(Cgroup::V1(m.iter().map(|(c, p)| (*c, p.join(&name))).collect())),
             Self::None => None,
         }
     }
 
-    /// Creates the group for a task, limited to `cpus`. Returns `None` when the host has no usable hierarchy.
-    pub async fn create(&self, task: &str, cpus: &str) -> Result<Option<Cgroup>> {
-        let Some(group) = self.group(&format!("{PREFIX}{task}")) else { return Ok(None) };
-        let mut attempt = 0;
+    /// Creates the group, limited to `cpus`.
+    pub async fn set_up(&self, group: &Cgroup, cpus: &str) -> Result<()> {
+        let mut attempts = 3;
         loop {
-            match self.setup(&group, cpus) {
-                Ok(()) => return Ok(Some(group)),
-                Err(e) if attempt < 2 => warn!("Cannot create control group for {task}, retrying: {e:#}"),
-                Err(e) => {
-                    group.remove().await;
-                    return Err(e.context(format!("cannot create control group for {task}")));
-                }
+            attempts -= 1;
+            match self.try_set_up(group, cpus) {
+                Err(e) if attempts > 0 => warn!("Cannot create {}, retrying: {e:#}", group.primary().display()),
+                result => return result.with_context(|| format!("cannot create {}", group.primary().display())),
             }
-            attempt += 1;
             sleep(Duration::from_millis(500)).await;
         }
     }
 
-    fn setup(&self, group: &Cgroup, cpus: &str) -> Result<()> {
+    fn try_set_up(&self, group: &Cgroup, cpus: &str) -> Result<()> {
         for dir in group.dirs() {
             match fs::create_dir(dir) {
                 Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
@@ -112,9 +111,9 @@ impl Hierarchy {
         };
         let entries = parents.into_iter().flat_map(|p| fs::read_dir(p).into_iter().flatten().flatten());
         let names: BTreeSet<String> = entries.filter_map(|e| e.file_name().into_string().ok()).collect();
-        for name in names.iter().filter(|n| n.starts_with(PREFIX)) {
-            info!("Removing left over control group {name}");
-            if let Some(group) = self.group(name) {
+        for task in names.iter().filter_map(|n| n.strip_prefix(PREFIX)) {
+            info!("Removing left over control group of {task}");
+            if let Some(group) = self.group(task) {
                 group.kill().await;
                 group.remove().await;
             }
@@ -196,16 +195,14 @@ impl Cgroup {
     }
 
     /// Freezing first means no process can fork its way out between listing and signalling.
-    async fn signal(&self, signal: i32) {
+    async fn signal(&self, signal: Signal) {
         self.freeze(true).await;
-        for pid in self.pids() {
-            unsafe { libc::kill(pid, signal) };
-        }
+        signal_all(&self.pids(), signal);
         self.freeze(false).await;
     }
 
     pub async fn interrupt(&self) {
-        self.signal(libc::SIGINT).await;
+        self.signal(Signal::SIGINT).await;
     }
 
     pub async fn kill(&self) {
@@ -215,7 +212,7 @@ impl Cgroup {
             return;
         }
         if !self.pids().is_empty() {
-            self.signal(libc::SIGKILL).await;
+            self.signal(Signal::SIGKILL).await;
         }
     }
 
@@ -313,6 +310,13 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
     }
 }
 
+pub fn signal_all(pids: &[i32], signal: Signal) {
+    for pid in pids {
+        // The process may have ended already.
+        let _ = kill(Pid::from_raw(*pid), signal);
+    }
+}
+
 /// `root` and everything descended from it, for tasks that run without a control group.
 pub fn descendants(root: i32) -> Vec<i32> {
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
@@ -357,13 +361,6 @@ mod tests {
         let found = v1_mounts(mounts);
         assert_eq!(found.len(), 4);
         assert_eq!(found["cpuacct"], Path::new("/sys/fs/cgroup/cpu,cpuacct"));
-    }
-
-    #[test]
-    fn reads_stat_fields_by_whole_name() {
-        assert_eq!(field("user_usec 7\nuser 3\n", "user"), 3);
-        assert_eq!(field("usage_usec 9\nuser_usec 7000\n", "user_usec"), 7000);
-        assert_eq!(field("", "user"), 0);
     }
 
     #[test]

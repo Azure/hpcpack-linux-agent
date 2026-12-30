@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, error, info, warn};
-use nix::unistd::{User, getgrouplist};
+use nix::unistd::{Gid, Uid, User, getgrouplist, setgid, setgroups, setuid};
 use tokio::process::Command;
 
 use crate::command::{DEFAULT_PATH, Output, root, run};
@@ -25,9 +25,9 @@ pub const WINDOWS_SYSTEM: &str = r"NT AUTHORITY\SYSTEM";
 #[derive(Clone, Debug)]
 pub struct Account {
     pub name: String,
-    pub uid: u32,
-    gid: u32,
-    groups: Vec<libc::gid_t>,
+    pub uid: Uid,
+    gid: Gid,
+    groups: Vec<Gid>,
     pub home: PathBuf,
 }
 
@@ -54,13 +54,7 @@ impl Account {
         let Some(user) = user else { return Ok(None) };
         let group_name = CString::new(name)?;
         let groups = tokio::task::block_in_place(|| getgrouplist(&group_name, user.gid))?;
-        Ok(Some(Self {
-            name: user.name,
-            uid: user.uid.as_raw(),
-            gid: user.gid.as_raw(),
-            groups: groups.into_iter().map(|g| g.as_raw()).collect(),
-            home: user.dir,
-        }))
+        Ok(Some(Self { name: user.name, uid: user.uid, gid: user.gid, groups, home: user.dir }))
     }
 
     /// A command that runs entirely with this account's identity. Privileges are dropped before `exec`, so it is safe
@@ -71,22 +65,19 @@ impl Account {
         c.env("USER", &self.name).env("LOGNAME", &self.name).current_dir("/");
         c.stdin(Stdio::null()).kill_on_drop(true);
         let (uid, gid, groups) = (self.uid, self.gid, self.groups.clone());
-        unsafe {
-            c.pre_exec(move || {
-                if libc::setgroups(groups.len(), groups.as_ptr()) != 0
-                    || libc::setgid(gid) != 0
-                    || libc::setuid(uid) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let drop_privileges = move || {
+            setgroups(&groups)?;
+            setgid(gid)?;
+            setuid(uid)?;
+            Ok(())
+        };
+        // SAFETY: after `fork`, `drop_privileges` only makes system calls. It neither allocates nor takes locks.
+        unsafe { c.pre_exec(drop_privileges) };
         c
     }
 
     pub fn own(&self, path: &Path) -> io::Result<()> {
-        chown(path, Some(self.uid), Some(self.gid))
+        chown(path, Some(self.uid.as_raw()), Some(self.gid.as_raw()))
     }
 
     /// Runs a fixed script as this account; `args` arrive as positional parameters and are never parsed by the shell.
@@ -94,7 +85,7 @@ impl Account {
         run(self.command("/bin/sh").args(["-c", script, "sh"]).args(args), input, HOME_LIMIT).await
     }
 
-    fn ssh_dir(&self) -> PathBuf {
+    pub fn ssh_dir(&self) -> PathBuf {
         self.home.join(".ssh")
     }
 
@@ -197,7 +188,7 @@ pub async fn ensure(name: &str, password: &str, is_admin: bool) -> Result<Accoun
         Some(a) => a,
         None => create(name, password, is_admin).await?,
     };
-    if account.uid == 0 {
+    if account.uid.is_root() {
         bail!("user {name} is an alias of root");
     }
     Ok(account)

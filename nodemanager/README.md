@@ -57,10 +57,20 @@ Jobs that may choose Docker options or volumes can become root on the node. That
 | File | Contents |
 | --- | --- |
 | `server.rs` | HTTP endpoint: authentication, dispatching, forwarding to other nodes |
-| `executor.rs` | Operations requested by the scheduler, heartbeat and registration |
-| `run.rs` | Life of one task, from preparing its folder to cleaning up |
-| `table.rs` | Jobs and tasks as reported to the scheduler |
-| `account.rs`, `cgroup.rs`, `docker.rs` | Users and SSH keys, control groups v1 and v2, containers |
-| `monitor.rs` | Metrics and hardware description |
+| `protocol.rs` | Requests from the scheduler |
+| `executor.rs` | What each request does, and who is told about the end of a task |
+| `jobs.rs` | The jobs and tasks on this node |
+| `task.rs` | Life of a task, from its preparation to its end |
+| `sandbox.rs`, `cgroup.rs`, `docker.rs` | Where a task runs: control groups v1 and v2, containers |
+| `launch.rs`, `account.rs` | Task folder, switching to the job user, SSH keys |
+| `output.rs` | Output of tasks |
+| `reports.rs`, `monitor.rs` | Heartbeat, registration, metrics and hardware description |
 | `hosts.rs`, `filter.rs` | `/etc/hosts` entries, execution filters |
-| `net.rs`, `config.rs`, `command.rs`, `logging.rs` | Shared infrastructure |
+| `node.rs`, `net.rs`, `config.rs`, `command.rs`, `logging.rs` | Shared infrastructure |
+
+`Task::run` is the only one that controls a task. It runs the task as one `async` function, `Task::work`, and drops it to
+cancel it. `work` therefore adds everything that has to be removed to the `Sandbox` before it creates it. All others send
+a request to stop the task and wait for the answer.
+
+What the agent sends and accepts has to stay as it is, down to the names in the JSON, as head nodes of all versions
+depend on it.

@@ -34,6 +34,8 @@ CGROUPS = '/sys/fs/cgroup'
 class HeadNode(BaseHTTPRequestHandler):
     requests = []
     lock = threading.Condition()
+    on_completion = staticmethod(lambda body: None)
+    knows_names = True
 
     def handle_request(self):
         if self.connection.version() == 'TLSv1.3':
@@ -45,9 +47,11 @@ class HeadNode(BaseHTTPRequestHandler):
         with self.lock:
             self.requests.append((self.path, self.headers, body))
             self.lock.notify_all()
+        if self.path.endswith('/taskcompleted'):
+            self.on_completion(body)
         reply, headers = 1000, {}
         if '/resolve/' in self.path:
-            reply = '127.0.0.1'
+            reply = '127.0.0.1' if self.knows_names else ''
         elif self.path.endswith('/hostsfile'):
             reply, headers = [{'Name': 'FAKENODE', 'Address': '10.1.2.3'}], {'UpdateId': 'one'}
         elif self.path.endswith('/getinstanceids'):
@@ -149,9 +153,11 @@ class AgentTest(unittest.TestCase):
             'CertificateChainFile': ROOT + '/certs/nodemanager.crt', 'PrivateKeyFile': ROOT + '/certs/nodemanager.key',
             'AzureInstanceMetaDataUri': cls.head + '/metadata', 'ClusterAuthenticationKey': KEY,
         }
-        with open(ROOT + '/nodemanager.json', 'w') as f:
-            json.dump(config, f)
-        os.chmod(ROOT + '/nodemanager.json', 0o644)
+        # The second one is what the documentation used to recommend.
+        for name in ('/nodemanager.json', '/nodemanager_backup.json'):
+            with open(ROOT + name, 'w') as f:
+                json.dump(config, f)
+            os.chmod(ROOT + name, 0o644)
         cls.agent = subprocess.Popen([ROOT + '/nodemanager'], cwd=ROOT, stdout=subprocess.DEVNULL)
         for _ in range(100):
             try:
@@ -175,14 +181,13 @@ class AgentTest(unittest.TestCase):
         with urllib.request.urlopen(request, context=ssl._create_unverified_context(), timeout=60) as response:
             return json.loads(response.read().decode())
 
-    def start(self, command, env=None, user='CORP\\alice', keys=(None, None), job=None, **info):
+    def start(self, command, env=None, user='CORP\\alice', keys=(None, None), task=None, **info):
         AgentTest.next_id += 1
-        task = AgentTest.next_id
-        job = job or task
+        task = task or AgentTest.next_id
         start = {'commandLine': command, 'taskRequeueCount': 0, 'environmentVariables': env or {}}
         start.update(info)
         self.call('startjobandtask', {
-            'm_Item1': {'JobId': job, 'TaskId': task}, 'm_Item2': start, 'm_Item3': user, 'm_Item4': 'Pa55-word!',
+            'm_Item1': {'JobId': task, 'TaskId': task}, 'm_Item2': start, 'm_Item3': user, 'm_Item4': 'Pa55-word!',
             'm_Item5': keys[0], 'm_Item6': keys[1]}, self.callback + 'taskcompleted')
         return task
 
@@ -219,9 +224,20 @@ class AgentTest(unittest.TestCase):
         body = HeadNode.wait('/computenodereported')[1]
         self.assertEqual(body['Name'], NODE)
 
+    def test_a_new_address_helps_a_stuck_heartbeat(self):
+        self.addCleanup(setattr, HeadNode, 'knows_names', True)
+        HeadNode.knows_names = False
+        # Failing makes the agent forget the names it knows.
+        self.call('ping', callback='https://127.0.0.1:1/computenodereported')
+        time.sleep(0.5)
+        self.call('ping', callback=self.callback + 'stuck/computenodereported')
+        time.sleep(0.5)
+        self.call('ping', callback=self.head + '/direct/computenodereported')
+        HeadNode.wait('/direct/computenodereported', timeout=5)
+
     def test_configuration_stays_private(self):
         config = ROOT + '/nodemanager.json'
-        self.assertEqual(mode(config), 0o600)
+        self.assertEqual((mode(config), mode(ROOT + '/nodemanager_backup.json')), (0o600, 0o600))
         inode = os.stat(config).st_ino
         self.call('ping', callback=self.callback + 'second/computenodereported')
         self.assertNotEqual(os.stat(config).st_ino, inode)
@@ -327,11 +343,28 @@ class AgentTest(unittest.TestCase):
         polite = self.start('trap "echo bye; exit 9" INT; touch /tmp/polite; while :; do sleep 0.1; done')
         stubborn = self.start('trap "" INT; touch /tmp/stubborn; while :; do sleep 0.1; done')
         self.wait_for(lambda: os.path.exists('/tmp/polite') and os.path.exists('/tmp/stubborn'), 'the tasks')
+        end = lambda task, grace=4: self.call(
+            'endtask', {'JobId': task, 'TaskId': task, 'TaskCancelGracePeriod': grace}, self.callback + 'taskcompleted')
+        self.assertEqual((end(polite)['ExitCode'], self.result(polite)['ExitCode']), (9, 9))
         begin = time.time()
-        for task in (polite, stubborn):
-            self.call('endtask', {'JobId': task, 'TaskId': task, 'TaskCancelGracePeriod': 4}, self.callback + 'taskcompleted')
+        self.assertFalse(end(stubborn)['Exited'])
+        # Asking again does not give it more time.
+        self.assertFalse(end(stubborn, 60)['Exited'])
         self.assertEqual(self.result(stubborn)['ExitCode'], 171)
         self.assertGreater(time.time() - begin, 3.5)
+
+    def test_starts_again_while_the_end_is_being_reported(self):
+        requeued = []
+
+        def requeue(body):
+            if body['TaskInfo']['ExitCode'] == 5 and not requeued:
+                requeued.append(body['TaskInfo']['TaskId'])
+                self.start('echo again', task=requeued[0], taskRequeueCount=1)
+        HeadNode.on_completion = staticmethod(requeue)
+        self.addCleanup(setattr, HeadNode, 'on_completion', staticmethod(lambda body: None))
+        task = self.start('exit 5')
+        second = lambda b: b['TaskInfo']['TaskId'] == task and b['TaskInfo']['TaskRequeueCount'] == 1
+        self.assertIn('again', HeadNode.wait('/taskcompleted', second)[1]['TaskInfo']['Message'])
 
     def test_end_job_reports_tasks(self):
         task = self.start('sleep 60')
@@ -362,11 +395,15 @@ class AgentTest(unittest.TestCase):
         os.chmod('/tmp/hook', 0o755)
         sh('cp -p /etc/pam.d/sudo /tmp/pam; echo "session required pam_exec.so /tmp/hook" >> /etc/pam.d/sudo')
         self.addCleanup(sh, 'cp -p /tmp/pam /etc/pam.d/sudo')
-        task = self.start('touch /tmp/zombie; sleep 654')
-        time.sleep(0.25)
-        self.call('endjob', {'JobId': task})
-        time.sleep(1.5)
-        self.assertFalse(os.path.exists('/tmp/zombie'))
+        for grace in (None, 0, 5):
+            task = self.start('touch /tmp/zombie; sleep 654')
+            time.sleep(0.25)
+            if grace is not None:
+                reply = self.call('endtask', {'JobId': task, 'TaskId': task, 'TaskCancelGracePeriod': grace})
+                self.assertEqual((reply['ExitCode'], reply['Exited']), (171, True))
+            self.call('endjob', {'JobId': task})
+            time.sleep(1.5)
+            self.assertFalse(os.path.exists('/tmp/zombie'), grace)
         self.assertEqual(sh('pgrep -fx "sleep 654" || true'), '')
         # Without the interruption, the task is moved back to where it can be tracked.
         task = self.start('cat /proc/self/cgroup; touch /tmp/moved; setsid sleep 654')
@@ -389,6 +426,51 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(os.listdir('/run/hpcnodemanager'), [])
 
     @unittest.skipUnless(DOCKER, 'needs Docker')
+    def test_ends_while_the_image_is_being_pulled(self):
+        # A registry that never answers
+        with socket.socket() as registry:
+            registry.bind(('127.0.0.1', 0))
+            registry.listen(5)
+            image = '127.0.0.1:{}/image'.format(registry.getsockname()[1])
+            clients = lambda: sh('pgrep -af "^docker run .*/image" || true')
+            for command in ('true', ''):
+                AgentTest.next_id += 1
+                task = AgentTest.next_id
+                start = threading.Thread(target=self.start, args=(command, {'CCP_DOCKER_IMAGE': image}), kwargs={'task': task})
+                start.start()
+                self.wait_for(clients, 'the pull')
+                reply = self.call('endtask', {'JobId': task, 'TaskId': task, 'TaskCancelGracePeriod': 0})
+                self.assertEqual((reply['ExitCode'], reply['Exited'], reply['PrimaryTask']), (171, True, bool(command)))
+                self.assertEqual(clients(), '')
+                start.join()
+
+    @unittest.skipUnless(DOCKER, 'needs Docker')
+    def test_slow_removal_does_not_delay_the_answer(self):
+        wrapper = '/usr/local/sbin/docker'
+        self.addCleanup(os.remove, wrapper)
+        with open(wrapper, 'w') as f:
+            f.write('#!/bin/sh\n[ "$1" != rm ] || sleep 5\nexec /usr/bin/docker "$@"\n')
+        os.chmod(wrapper, 0o755)
+        for operation in ('endtask', 'endjob'):
+            task = self.start('exit 3', env={'CCP_DOCKER_IMAGE': IMAGE})
+            self.wait_for(lambda: sh('pgrep -f "[d]ocker rm" || true'), 'the removal', 30)
+            begin = time.time()
+            reply = self.call(operation, {'JobId': task, 'TaskId': task, 'TaskCancelGracePeriod': 0}, self.callback + 'taskcompleted')
+            self.assertLess(time.time() - begin, 3)
+            info = reply if operation == 'endtask' else reply['Tasks'][0]
+            self.assertEqual((info['ExitCode'], info['Exited']), (3, True))
+            self.wait_for(lambda: not sh('docker ps -aq'), 'the container to be removed', 15)
+            time.sleep(0.5)
+            self.assertFalse([b for p, _, b in HeadNode.requests if p.endswith('/taskcompleted') and b['TaskInfo']['TaskId'] == task])
+        task = self.start('trap "exit 3" INT; echo ready; while :; do sleep 0.1; done', env={'CCP_DOCKER_IMAGE': IMAGE})
+        ids = {'JobId': task, 'TaskId': task}
+        self.wait_for(lambda: 'ready' in self.call('peektaskoutput', ids), 'the task', 30)
+        begin = time.time()
+        reply = self.call('endtask', dict(ids, TaskCancelGracePeriod=9), self.callback + 'taskcompleted')
+        self.assertLess(time.time() - begin, 4)
+        self.assertEqual((reply['ExitCode'], reply['Exited'], self.result(task)['ExitCode']), (3, True, 3))
+
+    @unittest.skipUnless(DOCKER, 'needs Docker')
     def test_docker_control_files_are_ignored(self):
         bystander = sh('docker run -d {} sleep 600'.format(IMAGE)).strip()
         task = self.start('cd $(dirname $CCP_MPI_HOSTFILE); echo {} > containerId; echo ready; sleep 600'.format(bystander),
@@ -408,6 +490,13 @@ class AgentTest(unittest.TestCase):
         reply = self.call('endjob', {'JobId': task})
         self.assertEqual([t['PrimaryTask'] for t in reply['Tasks']], [False])
         self.assertEqual(sh('docker ps -aq'), '')
+
+    @unittest.skipUnless(DOCKER, 'needs Docker')
+    def test_failed_mpi_container_is_removed_at_once(self):
+        # The image has no SSH server.
+        task = self.start('', env={'CCP_DOCKER_IMAGE': IMAGE})
+        self.assertEqual(sh('docker ps -aq'), '')
+        self.call('endjob', {'JobId': task})
 
     # Attempts by a job to gain root's privileges
 
@@ -460,7 +549,8 @@ class AgentTest(unittest.TestCase):
         time.sleep(0.3)
         self.run_task('true')
         slow.join()
-        self.assertLess(time.time() - begin, 5)
+        # A blocked home directory is given up after 10 seconds.
+        self.assertLess(time.time() - begin, 9)
 
     def test_ssh_keys_do_not_follow_links(self):
         self.result(self.start('mkdir -p ~/.ssh; ln -s /root/target ~/.ssh/authorized_keys; ln -s /root/new ~/.ssh/id_rsa',

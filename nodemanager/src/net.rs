@@ -1,11 +1,12 @@
 //! Outgoing HTTP to the head nodes, and resolution of the `{0}` placeholder through the naming service.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
+use parking_lot::Mutex;
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::tls::Version;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -66,7 +67,7 @@ impl Net {
     }
 
     pub fn invalidate(&self) {
-        self.locations.lock().unwrap().clear();
+        self.locations.lock().clear();
     }
 
     /// Replaces `{0}` in `uri` with the head node currently hosting the service named by `service_setting`.
@@ -79,7 +80,7 @@ impl Net {
     }
 
     async fn service_location(&self, service: &str) -> Result<String> {
-        if let Some(found) = self.locations.lock().unwrap().get(service) {
+        if let Some(found) = self.locations.lock().get(service) {
             return Ok(found.clone());
         }
         let servers = self.config.list("NamingServiceUri");
@@ -93,7 +94,7 @@ impl Net {
             match self.fetch_location(&uri).await {
                 Ok(location) => {
                     info!("Resolved {service} to {location} from {uri}");
-                    self.locations.lock().unwrap().insert(service.to_owned(), location.clone());
+                    self.locations.lock().insert(service.to_owned(), location.clone());
                     return Ok(location);
                 }
                 Err(e) => warn!("Cannot resolve {service} from {uri}: {e:#}"),

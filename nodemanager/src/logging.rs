@@ -4,9 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use parking_lot::Mutex;
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_FILES: u32 = 100;
@@ -77,10 +77,10 @@ impl Log for Logger {
             Level::Trace => "trace",
         };
         let now = chrono::Local::now().format("%m/%d %H:%M:%S%.3f");
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let tid = nix::unistd::gettid();
         let line = format!("[{now}] {tid} {level}: {}\n", record.args());
         let _ = std::io::stdout().write_all(line.as_bytes());
-        self.file.lock().unwrap().write(&line);
+        self.file.lock().write(&line);
     }
 
     fn flush(&self) {}

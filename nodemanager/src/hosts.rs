@@ -10,29 +10,30 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::time::sleep;
 
-use crate::config::Config;
-use crate::executor::Pace;
 use crate::net::{Net, json};
+use crate::node::Node;
+use crate::reports::Pace;
 
 const HOSTS_FILE: &str = "/etc/hosts";
 const UPDATE_ID: &str = "UpdateId";
 const DEFAULT_INTERVAL: u64 = 300;
 const MIN_INTERVAL: u64 = 30;
 
-pub async fn run(config: Arc<Config>, net: Arc<Net>) {
-    let uri = config.str("HostsFileUri");
+pub async fn run(node: Arc<Node>) {
+    let uri = node.config.str("HostsFileUri");
     if uri.is_empty() {
         return info!("HostsFileUri is not configured, /etc/hosts is not managed");
     }
-    let interval = config.int("HostsFetchInterval").and_then(|i| u64::try_from(i).ok()).unwrap_or(DEFAULT_INTERVAL);
+    let interval =
+        node.config.int("HostsFetchInterval").and_then(|i| u64::try_from(i).ok()).unwrap_or(DEFAULT_INTERVAL);
     let mut pace = Pace::new(interval.max(MIN_INTERVAL), 1);
     let mut update_id = String::new();
     loop {
-        let delay = match update(&net, &uri, &mut update_id).await {
+        let delay = match update(&node.net, &uri, &mut update_id).await {
             Ok(()) => pace.succeeded(),
             Err(e) => {
                 warn!("Cannot update {HOSTS_FILE}: {e:#}");
-                net.invalidate();
+                node.net.invalidate();
                 pace.failed()
             }
         };

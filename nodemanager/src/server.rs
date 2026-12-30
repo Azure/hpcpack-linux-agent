@@ -24,7 +24,8 @@ use tokio_openssl::SslStream;
 use crate::config::Config;
 use crate::executor::Executor;
 use crate::filter::FilterError;
-use crate::net::{AUTH_HEADER, CALLBACK_HEADER, Net};
+use crate::net::{AUTH_HEADER, CALLBACK_HEADER};
+use crate::node::Node;
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
@@ -34,9 +35,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(150);
 type Reply = Response<Full<Bytes>>;
 
 pub struct Server {
-    node: String,
-    config: Arc<Config>,
-    net: Arc<Net>,
+    node: Arc<Node>,
     executor: Arc<Executor>,
 }
 
@@ -78,14 +77,14 @@ async fn accept(tls: &SslContext, stream: TcpStream) -> Result<SslStream<TcpStre
 }
 
 impl Server {
-    pub fn new(node: String, config: Arc<Config>, net: Arc<Net>, executor: Arc<Executor>) -> Arc<Self> {
-        if config.str("ClusterAuthenticationKey").is_empty() {
+    pub fn new(node: Arc<Node>, executor: Arc<Executor>) -> Arc<Self> {
+        if node.config.str("ClusterAuthenticationKey").is_empty() {
             warn!("ClusterAuthenticationKey is not set: anyone who can reach this port can run commands as root");
         }
-        Arc::new(Self { node, config, net, executor })
+        Arc::new(Self { node, executor })
     }
 
-    pub async fn serve(self: Arc<Self>, endpoint: Endpoint) -> Result<()> {
+    pub async fn serve(self: Arc<Self>, endpoint: Endpoint) {
         loop {
             let stream = match endpoint.listener.accept().await {
                 Ok((stream, _)) => stream,
@@ -122,23 +121,21 @@ impl Server {
     async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Reply {
         let path = request.uri().path().to_owned();
         info!("{} {path}", request.method());
-        if request.method() == Method::GET && self.config.bool("Debug") {
+        if request.method() == Method::GET && self.node.config.bool("Debug") {
             return reply(StatusCode::OK, json!({ "status": "node manager working" }));
         }
         if request.method() != Method::POST {
             return text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
         }
         let header = |name: &str| request.headers().get(name).map(HeaderValue::as_bytes).unwrap_or_default().to_vec();
-        if !same(&header(AUTH_HEADER), self.config.str("ClusterAuthenticationKey").as_bytes()) {
+        if !same(&header(AUTH_HEADER), self.node.config.str("ClusterAuthenticationKey").as_bytes()) {
             warn!("Authentication key validation failed");
             return text(StatusCode::UNAUTHORIZED, "");
         }
         let callback = String::from_utf8_lossy(&header(CALLBACK_HEADER)).into_owned();
-        let parts: Vec<String> = path.split('/').skip(1).map(str::to_owned).collect();
-        let [api, node, operation] = &parts[..] else { return text(StatusCode::NOT_FOUND, "Not found") };
-        if api != "api" {
-            return text(StatusCode::NOT_FOUND, "Not found");
-        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let ["", "api", node, operation] = parts[..] else { return text(StatusCode::NOT_FOUND, "Not found") };
+        let (node, operation) = (node.to_uppercase(), operation.to_owned());
 
         let body = match Limited::new(request.into_body(), MAX_BODY).collect().await {
             Ok(body) => body.to_bytes(),
@@ -150,10 +147,9 @@ impl Server {
             Err(e) => return text(StatusCode::BAD_REQUEST, &format!("The request is not valid JSON: {e}")),
         };
 
-        let (node, operation) = (node.to_uppercase(), operation.clone());
         // Runs to completion even if the head node gives up waiting and closes the connection.
         let task = tokio::spawn(async move {
-            if node != self.node && node != "LOCALHOST" {
+            if node != self.node.name && node != "LOCALHOST" {
                 return self.forward(&node, &path, &body, &callback).await;
             }
             self.dispatch(&operation, body, callback).await
@@ -168,9 +164,9 @@ impl Server {
             "starttask" => e.start_task(body, callback).await,
             "endjob" => e.end_job(body).await,
             "endtask" => e.end_task(body, callback).await,
-            "ping" => e.ping(callback).await,
-            "metric" => e.metric(callback).await,
-            "metricconfig" => e.metric_config(body, callback).await,
+            "ping" => e.ping(&callback),
+            "metric" => e.metric(&callback),
+            "metricconfig" => e.metric_config(&body, &callback),
             "peektaskoutput" => e.peek_task_output(body).await,
             _ => return text(StatusCode::NOT_FOUND, "Cannot find the method"),
         };
@@ -187,13 +183,13 @@ impl Server {
 
     /// A head node that cannot reach every compute node sends requests through one that can.
     async fn forward(&self, node: &str, path: &str, body: &Value, callback: &str) -> Reply {
-        let listening = self.config.str("ListeningUri");
+        let listening = self.node.config.str("ListeningUri");
         let (scheme, port) = (listening.split("://").next(), listening.rsplit(':').next());
         let uri =
             format!("{}://{node}:{}{path}", scheme.unwrap_or("https"), port.unwrap_or("40002").trim_end_matches('/'));
         info!("Forwarding to {uri}");
         let result = async {
-            let response = self.net.post(&uri, body)?.header(CALLBACK_HEADER, callback).send().await?;
+            let response = self.node.net.post(&uri, body)?.header(CALLBACK_HEADER, callback).send().await?;
             let status = response.status();
             anyhow::Ok((status, response.bytes().await?))
         };

@@ -8,12 +8,18 @@ mod docker;
 mod executor;
 mod filter;
 mod hosts;
+mod jobs;
+mod launch;
 mod logging;
 mod monitor;
 mod net;
-mod run;
+mod node;
+mod output;
+mod protocol;
+mod reports;
+mod sandbox;
 mod server;
-mod table;
+mod task;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -44,6 +50,7 @@ fn main() -> ExitCode {
         }
     };
     logging::init(config.int("LogLevel").unwrap_or(2));
+    std::panic::set_hook(Box::new(|panic| error!("{panic}")));
     info!("Node manager {} started", version());
 
     let runtime = tokio::runtime::Runtime::new().expect("cannot start the runtime");
@@ -57,11 +64,10 @@ fn main() -> ExitCode {
 }
 
 async fn start(config: Arc<config::Config>) -> Result<(), (u8, anyhow::Error)> {
-    let bad_config = |e| (BAD_CONFIG, e);
-    let node = monitor::node_name().map_err(bad_config)?;
-    let net = Arc::new(net::Net::new(config.clone()).map_err(bad_config)?);
+    let node = Arc::new(node::Node::new(config).map_err(|e| (BAD_CONFIG, e))?);
     // Before anything is cleaned up or reported, in case another instance is running.
-    let endpoint = server::Endpoint::open(&config).await.map_err(|e| (CANNOT_LISTEN, e))?;
-    let executor = executor::Executor::start(node.clone(), config.clone(), net.clone()).await;
-    server::Server::new(node, config, net, executor).serve(endpoint).await.map_err(|e| (CANNOT_LISTEN, e))
+    let endpoint = server::Endpoint::open(&node.config).await.map_err(|e| (CANNOT_LISTEN, e))?;
+    let executor = executor::Executor::start(node.clone()).await;
+    server::Server::new(node, executor).serve(endpoint).await;
+    Ok(())
 }

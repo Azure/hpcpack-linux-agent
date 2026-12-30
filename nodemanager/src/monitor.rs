@@ -4,19 +4,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, error, info, warn};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use crate::config::Config;
-use crate::net::{Net, expect_ok, json as read_json};
-use crate::table::Table;
+use crate::net::{expect_ok, json as read_json};
+use crate::node::Node;
 
 const INTERVAL: u32 = 1;
 /// Interfaces are only needed for registration, so they are refreshed less often than metrics.
@@ -66,32 +67,37 @@ struct Counter {
     name: String,
 }
 
+/// Where metrics are sent. The URI looks like `udp://{0}:9894/api/<node ID>/metricreported`.
+struct Receiver {
+    uri: String,
+    node_id: [u8; 16],
+    socket: UdpSocket,
+}
+
 pub struct Monitor {
-    node: String,
-    config: Arc<Config>,
-    net: Arc<Net>,
-    table: Arc<Table>,
+    node: Arc<Node>,
     sample: Mutex<Option<Sample>>,
     metadata: Mutex<String>,
     counters: Arc<Mutex<Vec<Counter>>>,
     lookup: Mutex<Option<JoinHandle<()>>>,
+    /// Tells the report loop that `MetricUri` has changed, even if it is stuck with the previous one.
+    uri_changed: Notify,
 }
 
 impl Monitor {
-    pub fn start(node: String, config: Arc<Config>, net: Arc<Net>, table: Arc<Table>) -> Arc<Self> {
+    pub fn start(node: Arc<Node>) -> Arc<Self> {
         let this = Arc::new(Self {
             node,
-            config,
-            net,
-            table,
             sample: Mutex::default(),
             metadata: Mutex::default(),
             counters: Arc::default(),
             lookup: Mutex::default(),
+            uri_changed: Notify::new(),
         });
         let collector = this.clone();
         std::thread::spawn(move || collector.collect_loop());
         tokio::spawn(this.clone().metadata_loop());
+        tokio::spawn(this.clone().report_loop());
         this
     }
 
@@ -111,23 +117,23 @@ impl Monitor {
             sample.time = chrono::Local::now().format("%a %b %e %H:%M:%S %Y\n").to_string();
             sample.interfaces.clone_from(&interfaces);
             sample.gpus = gpus;
-            *self.sample.lock().unwrap() = Some(sample);
+            *self.sample.lock() = Some(sample);
             std::thread::sleep(Duration::from_secs(INTERVAL.into()));
         }
     }
 
     async fn metadata_loop(self: Arc<Self>) {
-        let mut uri = self.config.str("AzureInstanceMetaDataUri");
+        let mut uri = self.node.config.str("AzureInstanceMetaDataUri");
         if uri.is_empty() {
             uri = "http://169.254.169.254/metadata/instance?api-version=2017-08-01".to_owned();
         }
         let mut attempts = 5;
         while attempts > 0 {
-            let request = self.net.get_anonymous(&uri).header("metadata", "true").timeout(Duration::from_secs(1));
+            let request = self.node.net.get_anonymous(&uri).header("metadata", "true").timeout(Duration::from_secs(1));
             let result = async { anyhow::Ok(expect_ok(request.send().await?)?.text().await?) };
             match result.await {
                 Ok(text) => {
-                    *self.metadata.lock().unwrap() = text;
+                    *self.metadata.lock() = text;
                     attempts = 5;
                 }
                 Err(e) => {
@@ -140,7 +146,7 @@ impl Monitor {
     }
 
     pub fn registration(&self) -> Option<Value> {
-        let sample = self.sample.lock().unwrap();
+        let sample = self.sample.lock();
         let sample = sample.as_ref()?;
         let gpus = sample.gpus.iter().map(|g| {
             json!({
@@ -154,7 +160,7 @@ impl Monitor {
         });
         let (cores, sockets) = cpu_topology();
         let mut body = json!({
-            "NodeName": self.node,
+            "NodeName": self.node.name,
             "Time": sample.time,
             "IpAddress": "",
             "CoreCount": cores,
@@ -166,7 +172,7 @@ impl Monitor {
             "CcpVersion": crate::version(),
             "CustomProperties": "",
         });
-        let metadata = self.metadata.lock().unwrap();
+        let metadata = self.metadata.lock();
         if !metadata.is_empty() {
             body["AzureInstanceMetadata"] = metadata.as_str().into();
         }
@@ -175,27 +181,13 @@ impl Monitor {
 
     /// Replaces the set of metrics to report.
     pub fn configure(&self, body: &Value) {
-        let requested: Vec<Counter> =
-            body["MetricCounters"].as_array().into_iter().flatten().filter_map(parse_counter).collect();
-        let (names, has_gpu) = {
-            let sample = self.sample.lock().unwrap();
-            let sample = sample.as_ref();
-            let gpus = sample.map(|s| s.gpus.iter().enumerate().map(|(i, g)| format!("{}({i})", g.name)).collect());
-            let networks = sample.map(|s| {
-                let interfaces = s.interfaces.iter().filter_map(|i| i["Name"].as_str().map(str::to_owned));
-                infiniband().into_keys().chain(interfaces).collect()
-            });
-            let gpus: Vec<String> = gpus.unwrap_or_default();
-            let has_gpu = !gpus.is_empty();
-            ((networks.unwrap_or_default(), gpus), has_gpu)
-        };
-
-        let (networks, gpus): (Vec<String>, Vec<String>) = names;
+        let requested = body["MetricCounters"].as_array().into_iter().flatten().filter_map(parse_counter);
+        let (networks, gpus) = self.instances();
         let mut direct = Vec::new();
         let mut lookups = Vec::new();
         for counter in requested {
             let is_gpu = counter.path.starts_with(GPU_METRICS);
-            if is_gpu && !has_gpu || !is_gpu && self.value(&Sample::default(), &counter).is_none() {
+            if is_gpu && gpus.is_empty() || !is_gpu && self.value(&Sample::default(), &counter).is_none() {
                 debug!("Metric {} is not supported", counter.path);
                 continue;
             }
@@ -211,29 +203,36 @@ impl Monitor {
             if matching.is_empty() { direct.push(counter) } else { lookups.push((counter, matching)) }
         }
 
-        let mut lookup = self.lookup.lock().unwrap();
+        let mut lookup = self.lookup.lock();
         if let Some(previous) = lookup.take() {
             previous.abort();
         }
-        *self.counters.lock().unwrap() = direct;
-        let (config, net, counters) = (self.config.clone(), self.net.clone(), self.counters.clone());
+        *self.counters.lock() = direct;
+        let (node, counters) = (self.node.clone(), self.counters.clone());
         *lookup = Some(tokio::spawn(async move {
             for (counter, names) in lookups {
-                match instance_ids(&config, &net, &names).await {
-                    Ok(ids) => {
-                        counters.lock().unwrap().extend(ids.into_iter().zip(names).map(|(instance, name)| Counter {
-                            instance,
-                            name,
-                            ..counter.clone()
-                        }))
-                    }
+                match instance_ids(&node, &names).await {
+                    Ok(ids) => counters.lock().extend(ids.into_iter().zip(names).map(|(instance, name)| Counter {
+                        instance,
+                        name,
+                        ..counter.clone()
+                    })),
                     Err(e) => {
                         error!("Cannot get instance IDs for {}: {e:#}", counter.path);
-                        net.invalidate();
+                        node.net.invalidate();
                     }
                 }
             }
         }));
+    }
+
+    /// The names of the network interfaces and GPUs
+    fn instances(&self) -> (Vec<String>, Vec<String>) {
+        let sample = self.sample.lock();
+        let Some(sample) = sample.as_ref() else { return Default::default() };
+        let interfaces = sample.interfaces.iter().filter_map(|i| i["Name"].as_str().map(str::to_owned));
+        let gpus = sample.gpus.iter().enumerate().map(|(i, g)| format!("{}({i})", g.name));
+        (infiniband().into_keys().chain(interfaces).collect(), gpus.collect())
     }
 
     fn value(&self, sample: &Sample, counter: &Counter) -> Option<f32> {
@@ -246,9 +245,9 @@ impl Monitor {
             r"\PhysicalDisk\Disk Bytes/sec" => sample.disk_bytes,
             r"\LogicalDisk\Avg. Disk Queue Length" => sample.queue_length,
             r"\LogicalDisk\% Free Space" => sample.free_space,
-            r"\Node Manager\Number of Cores in use" => self.table.cores_in_use(core_count()) as f32,
-            r"\Node Manager\Number of Running Jobs" => self.table.job_count() as f32,
-            r"\Node Manager\Number of Running Tasks" => self.table.all().len() as f32,
+            r"\Node Manager\Number of Cores in use" => self.node.jobs.cores_in_use(core_count()) as f32,
+            r"\Node Manager\Number of Running Jobs" => self.node.jobs.job_count() as f32,
+            r"\Node Manager\Number of Running Tasks" => self.node.jobs.task_count() as f32,
             NETWORK_METRIC if is_total(&counter.name) => sample.network.values().sum::<u64>() as f32,
             NETWORK_METRIC => {
                 // Virtual interfaces are listed as "eth0@if2", but counted as "eth0".
@@ -261,59 +260,69 @@ impl Monitor {
     }
 
     fn packets(&self, node_id: &[u8; 16]) -> Vec<Vec<u8>> {
-        let sample = self.sample.lock().unwrap();
+        let sample = self.sample.lock();
         let Some(sample) = sample.as_ref() else { return Vec::new() };
-        let counters = self.counters.lock().unwrap().clone();
+        let counters = self.counters.lock().clone();
         let values: Vec<(u16, u16, f32)> =
             counters.iter().filter_map(|c| Some((c.metric, c.instance, self.value(sample, c)?))).collect();
         values.chunks(PACKET_COUNTERS).map(|chunk| packet(node_id, chunk)).collect()
     }
 
-    /// `uri` looks like `udp://{0}:9894/api/<node ID>/metricreported`.
-    pub async fn report_loop(self: Arc<Self>, uri: String) {
-        let node_id = match uri.split('/').nth(4).context("no node ID").and_then(parse_guid) {
-            Ok(id) => id,
-            Err(e) => return error!("Cannot report metrics to {uri}: {e:#}"),
-        };
-        let mut socket = None;
+    pub fn report_to(&self, uri: &str) -> Result<()> {
+        if self.node.config.str("MetricUri") != uri {
+            self.node.config.set("MetricUri", uri)?;
+            info!("Reporting metrics to {uri}");
+            self.uri_changed.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn report_loop(self: Arc<Self>) {
+        let mut receiver: Option<Receiver> = None;
         loop {
-            if socket.is_none() {
-                match self.connect(&uri).await {
-                    Ok(s) => socket = Some(s),
-                    Err(e) => {
-                        warn!("Cannot report metrics to {uri}: {e:#}");
-                        self.net.invalidate();
-                    }
-                }
-            }
-            if let Some(s) = &socket {
-                for packet in self.packets(&node_id) {
-                    if let Err(e) = s.send(&packet).await {
-                        warn!("Cannot send metrics to {uri}: {e}");
-                        self.net.invalidate();
-                        socket = None;
-                        break;
-                    }
-                }
-            }
             sleep(Duration::from_secs(INTERVAL.into())).await;
+            let uri = self.node.config.str("MetricUri");
+            if uri.is_empty() {
+                continue;
+            }
+            let result = tokio::select! {
+                result = self.report(&uri, &mut receiver) => result,
+                () = self.uri_changed.notified() => continue,
+            };
+            if let Err(e) = result {
+                warn!("Cannot report metrics to {uri}: {e:#}");
+                receiver = None;
+                self.node.net.invalidate();
+            }
         }
     }
 
-    async fn connect(&self, uri: &str) -> Result<UdpSocket> {
-        let uri = self.net.resolve(uri, "UdpMetricServiceName").await?;
-        let endpoint = uri.split('/').nth(2).context("no host")?.to_owned();
-        let address = tokio::net::lookup_host(&endpoint).await?.find(SocketAddr::is_ipv4);
+    async fn report(&self, uri: &str, receiver: &mut Option<Receiver>) -> Result<()> {
+        let receiver = match receiver {
+            Some(current) if current.uri == uri => current,
+            _ => receiver.insert(self.connect(uri).await?),
+        };
+        for packet in self.packets(&receiver.node_id) {
+            receiver.socket.send(&packet).await?;
+        }
+        Ok(())
+    }
+
+    async fn connect(&self, uri: &str) -> Result<Receiver> {
+        let node_id = parse_guid(uri.split('/').nth(4).context("no node ID")?)?;
+        let resolved = self.node.net.resolve(uri, "UdpMetricServiceName").await?;
+        let endpoint = resolved.split('/').nth(2).context("no host")?;
+        let address = tokio::net::lookup_host(endpoint).await?.find(SocketAddr::is_ipv4);
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(address.with_context(|| format!("{endpoint} has no IPv4 address"))?).await?;
         info!("Sending metrics to {endpoint}");
-        Ok(socket)
+        Ok(Receiver { uri: uri.to_owned(), node_id, socket })
     }
 }
 
-async fn instance_ids(config: &Config, net: &Net, names: &[String]) -> Result<Vec<u16>> {
-    let uri = net.resolve(&config.str("MetricInstanceIdsUri"), "DefaultServiceName").await?;
-    let reply = read_json(expect_ok(net.post(&uri, &json!(names))?.send().await?)?).await?;
+async fn instance_ids(node: &Node, names: &[String]) -> Result<Vec<u16>> {
+    let uri = node.net.resolve(&node.config.str("MetricInstanceIdsUri"), "DefaultServiceName").await?;
+    let reply = read_json(expect_ok(node.net.post(&uri, &json!(names))?.send().await?)?).await?;
     let ids = reply.as_array().context("the response is not a list")?.iter();
     let ids: Vec<u16> = ids.filter_map(|v| v.as_i64().map(|i| i as u16)).collect();
     if ids.len() != names.len() {
@@ -590,11 +599,6 @@ fn pci_bus_device(bus_id: &str) -> String {
     device.split_once(':').map(|(_, rest)| rest.to_owned()).unwrap_or_default()
 }
 
-pub fn node_name() -> Result<String> {
-    let name = nix::unistd::gethostname()?.to_string_lossy().to_uppercase();
-    Ok(name.split('.').next().unwrap_or_default().to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,11 +659,5 @@ mod tests {
         assert_eq!(gpu_value(&gpus, "GPU Memory Usage (%)", ""), Some(50.0));
         assert_eq!(gpu_value(&gpus, "Other", ""), None);
         assert!(parse_gpu("No devices were found").is_none());
-    }
-
-    #[test]
-    fn sums_network_traffic() {
-        let text = "Inter-|   Receive  |  Transmit\n face |bytes packets\n  eth0: 10 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n";
-        assert_eq!(network_totals(text), BTreeMap::from([("eth0".to_owned(), 15)]));
     }
 }

@@ -9,7 +9,7 @@ use log::info;
 use serde_json::Value;
 
 use crate::command::{root, run as run_command};
-use crate::run::TaskId;
+use crate::protocol::TaskId;
 
 const DIRECTORY: &str = "filters";
 /// Filters mount shares and the like, which can take a while.
