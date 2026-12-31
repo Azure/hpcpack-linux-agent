@@ -1,6 +1,3 @@
-[submodule "vcpkg"]
-	path = vcpkg
-	url = https://github.com/Microsoft/vcpkg.git
 [submodule "WALinuxAgent"]
 	path = WALinuxAgent
 	url = https://github.com/Azure/WALinuxAgent.git

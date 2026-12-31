@@ -1,29 +1,80 @@
-# manual trigger GitHub Actions
-# start with an environment with docker, then run docker container with bash script that builds and pushes nuget package to Azure Artifacts specified in secrets
-# https://docs.microsoft.com/en-us/azure/devops/artifacts/nuget/publish?view=azure-devops&tabs=windows#push-packages-to-azure-artifacts
-
+# Builds and tests the Linux node agent. To publish the NuGet package that the HPC Pack build
+# consumes, run this workflow manually with the version to publish.
 name: NuGet
 on:
+  pull_request:
+  push:
+    branches: [v2]
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version'
+        description: Version to publish to Azure Artifacts
         required: true
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: nodemanager
     steps:
-      - uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0
-      - name: clone submodules
-        run: git submodule update --init --recursive --no-recommend-shallow
-      - name: Build and push NuGet package
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Check formatting, lint and run unit tests
+        run: docker build --target test .
+      - name: Build and pack
+        run: ./build.sh "$VERSION"
+        env:
+          VERSION: ${{ inputs.version || format('0.0.{0}-ci', github.run_number) }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: nodemanager/build
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu:20.04, ubuntu:22.04, ubuntu:24.04, debian:12, almalinux:8, almalinux:9, opensuse/leap:15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: nodemanager/build
+      - name: Test on ${{ matrix.image }}
         run: |
-          docker run --rm \
-            -e PACKAGE_VERSION=${{ github.event.inputs.version }} \
-            -e PUBLISH_PACKAGE_FEED=${{ secrets.AZURE_ARTIFACTS_FEED }} \
-            -e PUBLISH_PACKAGE_USERNAME=${{ secrets.AZURE_ARTIFACTS_USERNAME }} \
-            -e PUBLISH_PACKAGE_PASSWORD=${{ secrets.AZURE_ARTIFACTS_PASSWORD }} \
-            -v "$(pwd):/hpcpack-linux-agent" \
-            -w "/hpcpack-linux-agent/nodemanager" \
-            phusion/holy-build-box:latest \
-            bash build_and_get_artifact.sh
+          # Artifacts do not keep file modes.
+          chmod +x nodemanager/build/hpcnodeagent/nodemanager{,-*}
+          bash nodemanager/tests/run.sh "$IMAGE"
+        env:
+          IMAGE: ${{ matrix.image }}
+
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+      - name: Push to Azure Artifacts
+        run: |
+          dotnet new nugetconfig
+          dotnet nuget add source "$FEED" --name feed --username "$USERNAME" --password "$PASSWORD" \
+            --store-password-in-clear-text --configfile nuget.config
+          dotnet nuget push HPCPackLinuxAgent.*.nupkg --source feed --api-key az
+        env:
+          FEED: ${{ secrets.AZURE_ARTIFACTS_FEED }}
+          USERNAME: ${{ secrets.AZURE_ARTIFACTS_USERNAME }}
+          PASSWORD: ${{ secrets.AZURE_ARTIFACTS_PASSWORD }}

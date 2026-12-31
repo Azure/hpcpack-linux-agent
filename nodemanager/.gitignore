@@ -1,3 +1,2 @@
 build
-*.nupkg
-nuget.config
+target

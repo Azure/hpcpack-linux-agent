@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts the build of the agent that matches the OpenSSL of this machine, preferring version 3.
+dir=$(dirname "$0")
+for version in 3 1.1; do
+	agent=$dir/nodemanager-openssl$version
+	if "$agent" -v > /dev/null 2>&1; then
+		exec "$agent" "$@"
+	fi
+done
+echo "The HPC Pack node agent needs OpenSSL 3 or 1.1.1 (libssl.so.3 or libssl.so.1.1) and glibc 2.28 or later." >&2
+exit 127

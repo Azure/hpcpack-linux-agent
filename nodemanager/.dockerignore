@@ -1,0 +1,4 @@
+*
+!Cargo.*
+!rust*.toml
+!src
