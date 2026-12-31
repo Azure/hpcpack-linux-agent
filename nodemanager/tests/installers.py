@@ -201,6 +201,26 @@ class ExtensionTest(InstallerTest):
         self.assertEqual(read(self.config), {'ClusterAuthenticationKey': 'rotated', 'Custom': 1})
         self.assertEqual(read(self.backup)['ClusterAuthenticationKey'], 'rotated')
 
+    def test_enable_only_restarts_the_agent_for_a_change(self):
+        self.module._is_nodemanager_daemon = lambda pid: True
+        for new_settings, folder, is_restarted in (
+                (False, self.extension, False), (True, self.extension, True), (False, '/', True)):
+            daemon = subprocess.Popen(['sleep', '60'], cwd=folder, start_new_session=True)
+            self.addCleanup(daemon.kill)
+            open(self.module.DaemonPidFilePath, 'w').close()
+            self.module.waagent.GetFileContents = lambda path: str(daemon.pid)
+            self.new_settings = new_settings
+            with mock.patch.object(self.module.subprocess, 'Popen') as process, \
+                    mock.patch.object(self.module.time, 'sleep'):
+                process.return_value.pid = 1
+                process.return_value.poll.return_value = None
+                self.run_operation('enable')
+                self.assertEqual(process.called, is_restarted)
+            if is_restarted:
+                self.assertEqual(daemon.wait(10), -9)
+            else:
+                self.assertIsNone(daemon.poll())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

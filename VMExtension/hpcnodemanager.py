@@ -434,11 +434,16 @@ def install():
         hutil.do_exit(1, 'Install','error','1', '{0}'.format(e))
 
 def enable():
-    #Always restart daemon and clear PID file
     hutil = parse_context('Enable')
     if os.path.isfile(DaemonPidFilePath):
         pid = waagent.GetFileContents(DaemonPidFilePath)
         if os.path.isdir(os.path.join("/proc", pid)) and _is_nodemanager_daemon(pid):
+            # waagent enables all extensions again whenever anything changes on this machine, such as another extension.
+            # A restart would end all jobs on this node, so only do it for new settings or a new version.
+            is_this_version = os.path.realpath(os.path.join("/proc", pid, "cwd")) == os.path.realpath(os.getcwd())
+            if is_this_version and not hutil.is_current_config_seq_greater_inused():
+                hutil.do_exit(0, 'Enable', 'success', '0',
+                              'HPC Linux node manager daemon is already running')
             waagent.Log("Stop old daemon: {0}".format(pid))
             os.killpg(int(pid), 9)
         os.remove(DaemonPidFilePath)
