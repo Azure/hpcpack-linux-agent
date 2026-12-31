@@ -329,6 +329,20 @@ class AgentTest(unittest.TestCase):
         self.assertGreater(info['WorkingSet'], 0)
         self.wait_for(lambda: not groups(), 'control groups to be removed')
 
+    def test_waits_until_control_groups_are_ready(self):
+        # Docker's own groups would be in the way.
+        if DOCKER or not os.path.isdir(CGROUPS + '/init'):
+            self.skipTest('needs cgroup v2 without Docker')
+        sh('echo "-cpu -cpuset -memory" > {}/cgroup.subtree_control'.format(CGROUPS))
+        agent = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(agent.wait)
+        self.addCleanup(agent.kill)
+        sh('echo {} > {}/cgroup.procs'.format(agent.pid, CGROUPS))
+        task = self.start('echo done')
+        time.sleep(4)
+        sh('echo {} > {}/init/cgroup.procs'.format(agent.pid, CGROUPS))
+        self.assertEqual(self.result(task)['ExitCode'], 0)
+
     def test_streams_output(self):
         task = self.start('for i in 1 2 3; do echo line $i; sleep 0.2; done; echo err >&2', stdout=self.head + '/api/message')
         self.result(task)

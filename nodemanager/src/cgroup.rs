@@ -73,7 +73,9 @@ impl Hierarchy {
 
     /// Creates the group, limited to `cpus`.
     pub async fn set_up(&self, group: &Cgroup, cpus: &str) -> Result<()> {
-        let mut attempts = 3;
+        // Right after a start, the agent itself is still in the way until systemd has run SystemdPost.sh, which takes
+        // a few seconds.
+        let mut attempts = 30;
         loop {
             attempts -= 1;
             match self.try_set_up(group, cpus) {
