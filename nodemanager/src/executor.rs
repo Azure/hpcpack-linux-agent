@@ -171,13 +171,18 @@ impl Executor {
         }
         task.set_ended(outcome);
         let is_known = answer_all(&task, asked, requests);
-        if let Some(callback) = callback.filter(|_| !is_known) {
-            self.report_end(&task, &callback).await;
+        let is_delivered = match callback.filter(|_| !is_known) {
+            Some(callback) => self.report_end(&task, &callback).await,
+            None => true,
+        };
+        // Otherwise, the scheduler finds the result in the next heartbeat and then ends the task. If the task was not
+        // there, it would run again.
+        if is_delivered {
+            self.node.jobs.remove(&task);
         }
-        self.node.jobs.remove(&task);
     }
 
-    async fn report_end(&self, task: &Task, callback: &str) {
+    async fn report_end(&self, task: &Task, callback: &str) -> bool {
         let node = &self.node;
         let id = task.id();
         let body = json!({ "JobId": id.job, "TaskInfo": task.report(), "NodeName": node.name });
@@ -193,7 +198,9 @@ impl Executor {
             error!("{id}: cannot report completion: {e:#}");
             node.jobs.request_resync();
             node.net.invalidate();
+            return false;
         }
+        true
     }
 
     pub async fn end_job(self: &Arc<Self>, body: Value) -> Result<Value> {
@@ -220,6 +227,11 @@ impl Executor {
             warn!("Job {job}, Task {task}: already finished");
             return Ok(Value::Null);
         };
+        if task.has_ended() {
+            // The scheduler has the result by now.
+            self.node.jobs.remove(&task);
+            return Ok(task.report());
+        }
         info!("{}: ending, grace period {grace_seconds}s", task.id());
         let grace = Duration::from_secs(grace_seconds.max(0) as u64);
         Ok(task.stop(TASK_ENDED, grace, Some(callback)).await)

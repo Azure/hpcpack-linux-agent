@@ -67,7 +67,7 @@ impl StartTicket<'_> {
             bail!("{id} was ended before it started");
         }
         let job = state.jobs.get_mut(&id.job).with_context(|| not_started(id.job))?;
-        // A task that has ended is only there until its report has arrived. The scheduler may start it again before.
+        // A task that has ended is only there until the scheduler has its result. It may start the task again before.
         if let Some(existing) = job.tasks.get(&id.task).filter(|t| !t.has_ended()) {
             warn!("{id}: the task has started already");
             existing.raise_requeue_count(id.requeue);

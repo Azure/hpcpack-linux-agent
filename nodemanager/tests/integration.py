@@ -48,8 +48,9 @@ class HeadNode(BaseHTTPRequestHandler):
         with self.lock:
             self.requests.append((self.path, self.headers, body))
             self.lock.notify_all()
-        if self.path.endswith('/taskcompleted'):
-            self.on_completion(body)
+        if self.path.endswith('/taskcompleted') and self.on_completion(body) is False:
+            self.close_connection = True
+            return
         reply, headers = 1000, {}
         if '/resolve/' in self.path:
             reply = '127.0.0.1' if self.knows_names else ''
@@ -381,6 +382,26 @@ class AgentTest(unittest.TestCase):
         task = self.start('exit 5')
         second = lambda b: b['TaskInfo']['TaskId'] == task and b['TaskInfo']['TaskRequeueCount'] == 1
         self.assertIn('again', HeadNode.wait('/taskcompleted', second)[1]['TaskInfo']['Message'])
+
+    def test_keeps_a_result_that_cannot_be_reported(self):
+        lost = []
+
+        def lose(body):
+            if body['TaskInfo']['ExitCode'] == 6:
+                lost.append(body['TaskInfo'])
+                return False
+        HeadNode.on_completion = staticmethod(lose)
+        self.addCleanup(setattr, HeadNode, 'on_completion', staticmethod(lambda body: None))
+        self.call('ping', callback=self.callback + 'computenodereported')
+        task = self.start('exit 6')
+        self.wait_for(lambda: lost, 'the report')
+        listed = lambda b: [t for j in b['Jobs'] if j['JobId'] == task for t in j['Tasks']]
+        self.assertEqual(listed(HeadNode.wait('/computenodereported', lambda b: b['JustStarted'] and listed(b) == lost)[1]), lost)
+        self.assertEqual(self.call('endtask', {'JobId': task, 'TaskId': task, 'TaskCancelGracePeriod': 0}), lost[0])
+        count = len(HeadNode.requests)
+        gone = lambda b: b in [r[2] for r in HeadNode.requests[count:]] and not listed(b)
+        HeadNode.wait('/computenodereported', gone)
+        self.assertEqual(len(lost), 1)
 
     def test_end_job_reports_tasks(self):
         task = self.start('sleep 60')
