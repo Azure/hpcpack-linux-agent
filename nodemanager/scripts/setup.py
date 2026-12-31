@@ -145,6 +145,10 @@ def use_systemd_service_unit():
 	if DistroName == "ubuntu" and re.match("^2[2-9]", DistroVersion):
 		return True
 
+	# SLES 15 cannot enable init scripts without an additional package.
+	if DistroName == "suse":
+		return True
+
 	return False
 
 def copy_direcotry(src, dest):
@@ -307,7 +311,11 @@ def update():
 	write_config(configfile, configjson)
 	if UseSystemdServiceUnit:
 		shutil.move(os.path.join(InstallRoot, "hpcagent.service"), "/etc/systemd/system/hpcagent.service")
+		# Earlier versions have installed an init script on some systems that have a unit now.
+		if os.path.isfile("/etc/init.d/hpcagent"):
+			os.remove("/etc/init.d/hpcagent")
 		Run("systemctl daemon-reload")
+		Run("systemctl enable hpcagent")
 	else:
 		shutil.move(os.path.join(InstallRoot, "hpcagent.sh"), "/etc/init.d/hpcagent")
 
